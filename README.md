@@ -4,6 +4,18 @@ Hive runs several Claude Desktop and Claude Code accounts plus OpenAI Codex side
 
 ![The Hive flyout with three Claude accounts, a Codex row and a waiting list of chats](docs/images/flyout.png)
 
+## Install
+
+Hive needs Windows 11 with the Claude Desktop app from the Microsoft Store, and a Rust toolchain to build it.
+
+```powershell
+git clone https://github.com/finalpantasy/hive-multi-account-launcher-manager
+cd hive-multi-account-launcher-manager
+cargo build --release
+```
+
+The program is `target\release\Hive.exe`. Copy it to any folder you like and run it there. Hive keeps its settings (`hive.json`), log and caches next to the exe.
+
 ## What it does
 
 - **Run accounts side by side.** Each Claude Desktop account gets its own profile folder and its own window. Open one, open all, or let Hive start the ones you pick when Windows starts.
@@ -38,18 +50,6 @@ When a chat finishes or needs you, a card waits in the corner you choose, on the
 ![The usage dashboard with per-account rings, cost by day, a work-hours heat map and model, project and account rankings](docs/images/dashboard.png)
 
 All numbers in the screenshots are sample data from `Hive.exe --demo`. The window is the real app drawing made-up accounts.
-
-## Install
-
-Hive needs Windows 11 with the Claude Desktop app from the Microsoft Store, and a Rust toolchain to build it.
-
-```powershell
-git clone https://github.com/finalpantasy/hive-multi-account-launcher-manager
-cd hive-multi-account-launcher-manager
-cargo build --release
-```
-
-The program is `target\release\Hive.exe`. Copy it to any folder you like and run it there. Hive keeps its settings (`hive.json`), log and caches next to the exe.
 
 ## First run
 
