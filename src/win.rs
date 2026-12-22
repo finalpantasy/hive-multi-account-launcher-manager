@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{GlobalFree, HWND, RECT, SYSTEMTIME};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, RRF_RT_REG_DWORD,
@@ -90,8 +90,10 @@ pub fn get_clipboard(hwnd: HWND) -> Option<String> {
         if !mem.is_null() {
             let p = GlobalLock(mem) as *const u16;
             if !p.is_null() {
+                // Stop at the block's end too: text without a closing NUL must not read past it.
+                let cap = GlobalSize(mem) / 2;
                 let mut n = 0;
-                while *p.add(n) != 0 {
+                while n < cap && *p.add(n) != 0 {
                     n += 1;
                 }
                 out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));

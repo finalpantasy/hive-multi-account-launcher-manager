@@ -4,7 +4,7 @@
 //! tray menu hasn't been opened for 24 hours, and only a right-click on its tray icon
 //! counts as opening it (that right-click also fetches usage at once and saves the
 //! time, so it lasts across restarts). The app sends
-//! that right-click itself, only while he is away from the keyboard. So, once he has
+//! that right-click itself, only while the user is away from the keyboard. So, once the user has
 //! been idle for a few minutes, an open account whose "tray opened" time is over 20
 //! hours old, or whose usage numbers are over 2 hours stale (at most 6 nudges per account per day), gets the right-click message on
 //! its tray icon; any menu it opens is closed and the window that was in front is put

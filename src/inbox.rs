@@ -64,6 +64,9 @@ pub fn post(to: &str, card: &str, status: &str, text: &str, from: &str) -> Resul
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
     let path = d.join(format!("{to}.jsonl"));
+    // The lock keeps a read's trim from running between this post's open and write. If it is
+    // not free in 3 seconds the post goes in anyway: a post must not be lost.
+    let _lock = crate::fsutil::lock_for(&path, std::time::Duration::from_secs(3));
     // One write call on an append handle: two posts at once do not interleave. A sharing
     // violation (a reader holding the file) is retried for about 3 seconds.
     for _ in 0..120 {
@@ -82,19 +85,8 @@ fn cursor_of(to: &str) -> u64 {
 }
 
 fn set_cursor(to: &str, at: u64) {
-    let d = dir();
-    let tmp = d.join(format!("{to}.cursor.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, at.to_string()).is_err() {
-        return;
-    }
-    // A reader can hold the cursor file for a moment: retry the rename like post does.
-    for _ in 0..5 {
-        if std::fs::rename(&tmp, d.join(format!("{to}.cursor"))).is_ok() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let _ = std::fs::remove_file(&tmp);
+    // Unique temp name, rename retried: a reader can hold the cursor file for a moment.
+    let _ = crate::fsutil::write_atomic(&dir().join(format!("{to}.cursor")), at.to_string().as_bytes());
 }
 
 /// Most characters of a post's text shown in a read or hook line.
@@ -194,11 +186,24 @@ fn show(raw: &str) -> String {
     clip(&line, MAX_OUT - 1).to_string()
 }
 
-/// Unread lines (at most 20 lines and 3 KB, the first line always) and the offset just
-/// after the last one returned. With `mark`, that offset becomes the cursor.
-pub fn read_unread(to: &str, mark: bool) -> Vec<String> {
+/// What a scan of the unread part of `<to>.jsonl` found.
+struct Unread {
+    lines: Vec<String>,
+    /// The cursor that marks `lines` as read (None when nothing is unread).
+    next: Option<u64>,
+    /// The file's length when it was scanned.
+    len: u64,
+}
+
+/// A read-all inbox file past this size is emptied once everything in it has been read.
+const TRIM_AT: u64 = 128 * 1024;
+
+/// Unread lines (at most 20 lines and 3 KB, the first line always) and the cursor after the
+/// last one returned. Marks nothing.
+fn scan_unread(to: &str) -> Unread {
+    let none = |len| Unread { lines: Vec::new(), next: None, len };
     let path = dir().join(format!("{to}.jsonl"));
-    let Ok(mut f) = std::fs::File::open(&path) else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(&path) else { return none(0) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut start = cursor_of(to);
     if start > len {
@@ -213,14 +218,14 @@ pub fn read_unread(to: &str, mark: bool) -> Vec<String> {
         }
     }
     if start == len {
-        return Vec::new();
+        return none(len);
     }
     if f.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
+        return none(len);
     }
     let mut buf = Vec::new();
     if f.take(len - start).read_to_end(&mut buf).is_err() {
-        return Vec::new();
+        return none(len);
     }
     let mut out = Vec::new();
     let mut used = 0;
@@ -237,10 +242,34 @@ pub fn read_unread(to: &str, mark: bool) -> Vec<String> {
         out.push(line);
         end += chunk.len();
     }
-    if mark && end > 0 {
-        set_cursor(to, start + end as u64);
+    Unread { lines: out, next: (end > 0).then_some(start + end as u64), len }
+}
+
+/// Mark a scan as read. When that leaves the whole file read and it is large, the file is
+/// emptied (the caller holds the lock, so no post is in flight) and the cursor goes to 0:
+/// inbox files never grow without bound.
+fn commit_unread(to: &str, u: &Unread, locked: bool) {
+    let Some(n) = u.next else { return };
+    let path = dir().join(format!("{to}.jsonl"));
+    if locked && n == u.len && n >= TRIM_AT && std::fs::metadata(&path).map(|m| m.len()).ok() == Some(u.len) && crate::fsutil::write_atomic(&path, b"").is_ok() {
+        set_cursor(to, 0);
+        return;
     }
-    out
+    set_cursor(to, n);
+}
+
+fn lock_inbox(to: &str) -> Option<crate::fsutil::Lock> {
+    crate::fsutil::lock_for(&dir().join(format!("{to}.jsonl")), crate::fsutil::HOOK_WAIT)
+}
+
+/// Unread lines. With `mark`, they become read.
+pub fn read_unread(to: &str, mark: bool) -> Vec<String> {
+    let lock = lock_inbox(to);
+    let u = scan_unread(to);
+    if mark {
+        commit_unread(to, &u, lock.is_some());
+    }
+    u.lines
 }
 
 /// The last 20 lines (3 KB at most), oldest first, without marking anything read.
@@ -265,14 +294,25 @@ pub fn read_all(to: &str) -> Vec<String> {
 
 /// What `--inbox hook <to>` prints: nothing for no unread lines, or for missing, bad or
 /// extra arguments.
+#[cfg(test)]
 fn hook_lines(args: &[String]) -> Vec<String> {
+    hook_deliver(args, &mut |_| true)
+}
+
+/// The hook's lines, handed to `emit` as one text. The cursor moves only when `emit` says it
+/// got through: a closed pipe leaves the lines unread for the next prompt.
+fn hook_deliver(args: &[String], emit: &mut dyn FnMut(&str) -> bool) -> Vec<String> {
     let Some(to) = args.first().filter(|t| valid_name(t)) else { return Vec::new() };
-    let lines = read_unread(to, true);
-    if lines.is_empty() {
-        return lines;
+    let lock = lock_inbox(to);
+    let u = scan_unread(to);
+    if u.lines.is_empty() {
+        return Vec::new();
     }
-    let mut out = vec![format!("Hive inbox ({} new for {to}):", lines.len())];
-    out.extend(lines);
+    let mut out = vec![format!("Hive inbox ({} new for {to}):", u.lines.len())];
+    out.extend(u.lines.iter().cloned());
+    if emit(&format!("{}\n", out.join("\n"))) {
+        commit_unread(to, &u, lock.is_some());
+    }
     out
 }
 
@@ -347,9 +387,7 @@ pub fn cli(args: &[String]) {
             // A hook must never fail (exit 2 blocks every prompt): bad args print nothing.
             if sub == "hook" {
                 crate::console();
-                for l in hook_lines(&args[1..]) {
-                    emit(&l);
-                }
+                hook_deliver(&args[1..], &mut |t| crate::fsutil::out(t));
                 return;
             }
             let Some(to) = args.get(1).filter(|t| valid_name(t)) else { usage_exit() };
@@ -444,7 +482,7 @@ mod tests {
 
     #[test]
     fn session_ids_do_not_replace_the_card_label() {
-        for f in ["local_1a89f162-5776-4c3e-9d42-3e6456cbed19", "1a89f162-5776-4c3e-9d42-3e6456cbed19", "unknown", ""] {
+        for f in ["local_11111111-2222-3333-4444-555555555555", "11111111-2222-3333-4444-555555555555", "unknown", ""] {
             assert_eq!(line("128", "info", "hi", f), "[2026-11-23 19:10:31] card 128 INFO: hi", "from {f}");
         }
         // A real name still shows.
@@ -468,6 +506,45 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out[1].starts_with('[') && !out[1].contains('\n'));
         assert!(out[1].chars().count() <= 300 + 50, "{}", out[1].chars().count());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_hook_whose_output_never_arrived_leaves_the_posts_unread() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = temp("closed");
+        post("coord", "9", "done", "first", "w1").unwrap();
+        let a = argv(&["coord"]);
+        let shown = hook_deliver(&a, &mut |_| false); // a closed pipe
+        assert_eq!(shown.len(), 2);
+        let again = hook_deliver(&a, &mut |_| true);
+        assert_eq!(again.len(), 2, "still unread after a failed print");
+        assert!(hook_deliver(&a, &mut |_| true).is_empty(), "read after a good print");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_fully_read_big_inbox_file_is_emptied_but_unread_posts_are_kept() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = temp("trim");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("coord.jsonl");
+        let line = format!("{}
+", serde_json::json!({"at": 1, "from": "w", "card": "1", "status": "info", "text": "x".repeat(900)}));
+        let n = (TRIM_AT as usize / line.len()) + 2;
+        std::fs::write(&path, line.repeat(n)).unwrap();
+        // 20 lines per read: read until empty. The file is emptied only on the read that finishes it.
+        let mut reads = 0;
+        while !read_unread("coord", true).is_empty() {
+            reads += 1;
+            assert!(reads < 100);
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "all read and over the limit: emptied");
+        assert_eq!(cursor_of("coord"), 0);
+        post("coord", "2", "done", "after the trim", "w1").unwrap();
+        let got = read_unread("coord", true);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("after the trim"));
         let _ = std::fs::remove_dir_all(d);
     }
 

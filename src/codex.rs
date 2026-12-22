@@ -40,29 +40,74 @@ fn sorted_dirs(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The newest session logs (last two days that have any).
-fn newest_logs(home: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+type Log = (std::time::SystemTime, PathBuf);
+
+fn logs_of(day: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(day).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+}
+
+fn newest(mut logs: Vec<Log>, n: usize) -> Vec<Log> {
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    logs.truncate(n);
+    logs
+}
+
+/// The newest logs of the older days, by each file's own time. The folder listing is no good here: while
+/// Codex holds a log open, the listing keeps the time it had when it was opened.
+fn older_by_file(days: &[PathBuf]) -> Vec<Log> {
+    newest(days.iter().flat_map(|d| logs_of(d)).filter_map(|e| Some((std::fs::metadata(e.path()).ok()?.modified().ok()?, e.path()))).collect(), 4)
+}
+
+/// The same, remembered: older days hold thousands of logs. A thread reads their times again every 3
+/// minutes; the first answer comes from the folder listing.
+fn older_logs(home: &Path, days: &[PathBuf]) -> Vec<Log> {
+    static KNOWN: std::sync::Mutex<Vec<(PathBuf, std::time::Instant, Vec<Log>)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut known) = KNOWN.lock() else { return Vec::new() };
+    let at = known.iter().position(|k| k.0 == home);
+    if at.is_none_or(|i| known[i].1.elapsed() > std::time::Duration::from_secs(180)) {
+        match at {
+            Some(i) => known[i].1 = std::time::Instant::now(),
+            None => {
+                let listed = days.iter().flat_map(|d| logs_of(d)).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+                known.push((home.to_path_buf(), std::time::Instant::now(), newest(listed, 4)));
+            }
+        }
+        let (home, days) = (home.to_path_buf(), days.to_vec());
+        std::thread::spawn(move || {
+            let found = older_by_file(&days);
+            if let Ok(mut known) = KNOWN.lock() {
+                if let Some(k) = known.iter_mut().find(|k| k.0 == home) {
+                    k.2 = found;
+                }
+            }
+        });
+    }
+    let paths: Vec<PathBuf> = known.iter().find(|k| k.0 == home).map(|k| k.2.iter().map(|l| l.1.clone()).collect()).unwrap_or_default();
+    drop(known);
+    paths.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).collect()
+}
+
+/// The newest session logs: the last two days that have any, plus an older thread that is in use again
+/// (its log stays in the folder of the day it began).
+fn newest_logs(home: &Path) -> Vec<Log> {
+    const DAYS: usize = 14;
     let mut days = Vec::new();
     'outer: for y in sorted_dirs(&home.join("sessions")) {
         for m in sorted_dirs(&y) {
             for d in sorted_dirs(&m) {
                 days.push(d);
-                if days.len() == 2 {
+                if days.len() == DAYS {
                     break 'outer;
                 }
             }
         }
     }
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = days
-        .iter()
-        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.truncate(4);
-    files
+    let (recent, older) = days.split_at(days.len().min(2));
+    let mut files = older_by_file(recent);
+    if !older.is_empty() {
+        files.extend(older_logs(home, older));
+    }
+    newest(files, 4)
 }
 
 /// The last answer, by file and size: an unchanged log isn't read again.
@@ -437,28 +482,107 @@ fn toml_strings(s: &str) -> Option<Vec<String>> {
     (rest.is_empty() || rest.starts_with('#')).then_some(out)
 }
 
-/// Codex's computer-use helper puts itself first and keeps the setting it found as
-/// `--previous-notify '<JSON list>'`, which it runs on every signal. When that list is
-/// this app's command, this app is still in the chain: (index of the value, the list).
-fn nested_ours(v: &[String], me: &str) -> Option<(usize, Vec<String>)> {
-    let i = v.iter().position(|a| a == PREVIOUS)? + 1;
-    let inner: Vec<String> = serde_json::from_str(v.get(i)?).ok()?;
-    is_ours(&inner, me).then_some((i, inner))
+const PREVIOUS: &str = "--previous-notify";
+/// Codex's computer-use helper: one is enough, whatever version folder it names.
+const HELPER: &str = "codex-computer-use.exe";
+
+/// Every program a notify setting runs, outermost first, each without the part that names the
+/// next one. This app names the next after `--then`. Codex's helper puts itself first and keeps
+/// the setting it found as `--previous-notify '<JSON list>'`, again on each Codex update, so the
+/// chain can be any depth.
+fn chain(v: &[String], me: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut next = v.to_vec();
+    // Each round takes a part of the list before it, so this ends.
+    while !next.is_empty() {
+        let mut own = std::mem::take(&mut next);
+        if is_ours(&own, me) {
+            if let Some(i) = own.iter().position(|a| a == THEN) {
+                next = own.split_off(i + 1);
+                own.pop();
+            }
+        } else if let Some(i) = own.iter().position(|a| a == PREVIOUS) {
+            if let Some(inner) = own.get(i + 1).and_then(|a| serde_json::from_str::<Vec<String>>(a).ok()) {
+                own.drain(i..i + 2);
+                next = inner;
+            }
+        }
+        out.push(own);
+    }
+    out
 }
 
-const PREVIOUS: &str = "--previous-notify";
+fn file_name(p: &str) -> String {
+    std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
 
-/// This app's command, directly or kept by the helper.
+/// The programs of a chain that are not this app, each once. The outermost copy of Codex's
+/// helper is the newest, so that one stays.
+fn others(chain: Vec<Vec<String>>, me: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for p in chain {
+        let name = file_name(&p[0]);
+        let same = |o: &Vec<String>| file_name(&o[0]) == name && (name == HELPER || o[1..] == p[1..]);
+        if !is_ours(&p, me) && !out.iter().any(same) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Programs as one command: each keeps the next as its `--previous-notify`.
+fn nest(programs: &[Vec<String>]) -> Vec<String> {
+    let Some((first, rest)) = programs.split_first() else { return Vec::new() };
+    let mut out = first.clone();
+    if !rest.is_empty() {
+        out.extend([PREVIOUS.to_string(), serde_json::to_string(&nest(rest)).unwrap_or_default()]);
+    }
+    out
+}
+
+/// The setting with this app in it exactly once, however deep it was nested: right after the
+/// helper when the helper is first, else first itself.
+fn flat(v: &[String], me: &str, account: Option<&str>) -> Vec<String> {
+    let c = chain(v, me);
+    let helper_first = hooked(v, me) && !is_ours(v, me);
+    let rest = others(c, me);
+    let with = |rest: &[Vec<String>]| {
+        let mut mine = ours(me, account);
+        if !rest.is_empty() {
+            mine.push(THEN.into());
+            mine.extend(nest(rest));
+        }
+        mine
+    };
+    match rest.split_first() {
+        Some((first, rest)) if helper_first => {
+            let mut out = first.clone();
+            out.extend([PREVIOUS.to_string(), serde_json::to_string(&with(rest)).unwrap_or_default()]);
+            out
+        }
+        _ => with(&rest),
+    }
+}
+
+/// `flat`, when the setting is not that already. (Slashes and case in this exe's path don't matter.)
+fn flattened(v: &[String], me: &str, account: Option<&str>) -> Option<Vec<String>> {
+    let new = flat(v, me, account);
+    let (a, b) = (chain(v, me), chain(&new, me));
+    let same = a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| if is_ours(x, me) { same_path(&x[0], &y[0]) && x[1..] == y[1..] } else { x == y });
+    (!same).then_some(new)
+}
+
+/// This app's command, at any depth.
 fn hooked(v: &[String], me: &str) -> bool {
-    is_ours(v, me) || nested_ours(v, me).is_some()
+    chain(v, me).iter().any(|p| is_ours(p, me))
 }
 
 fn is_ours(v: &[String], me: &str) -> bool {
     if v.len() < 3 {
         return false; // `notify = []` and the like
     }
-    let name = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-    let named = name(&v[0]) == name(me) || crate::OLD_EXES.iter().any(|o| name(&v[0]).as_deref() == Some(&o.to_ascii_lowercase()));
+    let name = file_name(&v[0]);
+    let named = name == file_name(me) || crate::OLD_EXES.iter().any(|o| name == o.to_ascii_lowercase());
     named && v[1] == "--event" && v[2] == "codex"
 }
 
@@ -466,22 +590,6 @@ fn is_ours(v: &[String], me: &str) -> bool {
 fn same_path(a: &str, b: &str) -> bool {
     let n = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
     n(a) == n(b)
-}
-
-/// Our part of the setting with this exe's path in it, when it names another (the old
-/// "Switchboard.exe" or "ClaudeAccounts.exe", or the app moved). None when nothing needs to change.
-fn retarget(v: &[String], me: &str) -> Option<Vec<String>> {
-    if is_ours(v, me) {
-        return (!same_path(&v[0], me)).then(|| std::iter::once(me.to_string()).chain(v[1..].iter().cloned()).collect());
-    }
-    let (at, mut inner) = nested_ours(v, me)?;
-    if same_path(&inner[0], me) {
-        return None;
-    }
-    inner[0] = me.to_string();
-    let mut out = v.to_vec();
-    out[at] = serde_json::to_string(&inner).ok()?;
-    Some(out)
 }
 
 /// The program that had the notify setting before us (passed every signal), if any.
@@ -518,36 +626,18 @@ fn rewrite_for(text: &str, me: &str, account: Option<&str>, on: bool) -> Result<
         (Notify::Unreadable, _) => {
             return Err("Codex's notify setting is written in a form this app won't change safely. Edit ~/.codex/config.toml by hand.".into())
         }
-        (Notify::Line(i, v), true) if hooked(&v, me) => match retarget(&v, me) {
+        (Notify::Line(i, v), true) => match flattened(&v, me, account) {
             Some(new) => lines[i] = toml_at(i, &new),
             None => return Ok(None),
         },
-        (Notify::Line(i, v), true) => {
-            let mut new = ours(me, account);
-            new.push(THEN.into());
-            new.extend(v);
-            lines[i] = toml_at(i, &new);
-        }
         (Notify::Absent, true) => {
             // After any comments at the top, before the first [table].
             let at = lines.iter().position(|l| !l.trim_start().starts_with('#')).unwrap_or(lines.len());
             lines.insert(at, toml(&ours(me, account)));
         }
-        (Notify::Line(i, mut v), false) if nested_ours(&v, me).is_some() => {
-            // Take this app out of the helper's chain. What this app passed signals on to
-            // goes back in its place, unless that is the helper itself (it would call itself).
-            let (at, inner) = nested_ours(&v, me).unwrap_or_default();
-            let old = forwarded(&inner).to_vec();
-            let same = |a: &str, b: &str| std::path::Path::new(a).file_name() == std::path::Path::new(b).file_name();
-            if old.is_empty() || old.first().zip(v.first()).is_some_and(|(a, b)| same(a, b)) {
-                v.drain(at - 1..=at);
-            } else {
-                v[at] = serde_json::to_string(&old).unwrap_or_default();
-            }
-            lines[i] = toml_at(i, &v);
-        }
-        (Notify::Line(i, v), false) if is_ours(&v, me) => {
-            let old = forwarded(&v).to_vec();
+        (Notify::Line(i, v), false) if hooked(&v, me) => {
+            // Take this app out of the chain, at every depth; the others stay, each once.
+            let old = nest(&others(chain(&v, me), me));
             if old.is_empty() {
                 lines.remove(i);
             } else {
@@ -579,6 +669,8 @@ pub enum NotifyStatus {
     Ok,
     /// This app's command is there but names another exe (the program it names).
     Old(String),
+    /// This app or Codex's helper is in the setting more than once (programs in the chain).
+    Nested(usize),
     /// No notify setting, or one without this app.
     Missing,
     /// A form this app won't edit.
@@ -590,13 +682,14 @@ fn notify_status(text: &str, me: &str) -> NotifyStatus {
         Notify::Unreadable => NotifyStatus::Unreadable,
         Notify::Absent => NotifyStatus::Missing,
         Notify::Line(_, v) if !hooked(&v, me) => NotifyStatus::Missing,
-        Notify::Line(_, v) => match retarget(&v, me) {
-            None => NotifyStatus::Ok,
-            Some(_) => {
-                let named = if is_ours(&v, me) { v[0].clone() } else { nested_ours(&v, me).map(|(_, i)| i[0].clone()).unwrap_or_default() };
-                NotifyStatus::Old(named)
+        Notify::Line(_, v) if flattened(&v, me, None).is_none() => NotifyStatus::Ok,
+        Notify::Line(_, v) => {
+            let c = chain(&v, me);
+            match c.iter().find(|p| is_ours(p, me) && !same_path(&p[0], me)) {
+                Some(p) => NotifyStatus::Old(p[0].clone()),
+                None => NotifyStatus::Nested(c.len()),
             }
-        },
+        }
     }
 }
 
@@ -895,7 +988,79 @@ notify = ['C:\Codex\codex-computer-use.exe', "turn-ended", "--previous-notify", 
         assert!(!is_ours(&[], ME));
         assert!(!is_ours(&[ME.to_string()], ME));
         assert!(!hooked(&[], ME));
-        assert!(retarget(&[], ME).is_none());
+        assert!(chain(&[], ME).is_empty());
+        assert_eq!(rewrite("notify = []\n", ME, true).unwrap().unwrap(), "notify = [\"C:\\\\Tools\\\\ClaudeAccounts.exe\",\"--event\",\"codex\"]\n");
+    }
+
+    /// What repeated Codex updates did: each puts a new helper around the whole setting, and this
+    /// app, not seeing itself one level down, wrapped it again.
+    fn deep(levels: usize, account: Option<&str>) -> String {
+        let mut v = ours(ME, account);
+        for n in 1..=levels {
+            let mut helper = vec![format!("C:\\Codex_{n}\\codex-computer-use.exe"), "turn-ended".into(), PREVIOUS.into(), serde_json::to_string(&v).unwrap()];
+            if n < levels {
+                v = ours(ME, account);
+                v.push(THEN.into());
+                v.append(&mut helper);
+            } else {
+                v = helper;
+            }
+        }
+        format!("model = \"m\"\nnotify = {}\n[agents]\n", serde_json::to_string(&v).unwrap())
+    }
+
+    #[test]
+    fn any_depth_flattens_to_one_entry_in_both_profiles() {
+        for account in [None, Some("Codex Work")] {
+            for levels in 1..=7 {
+                let text = deep(levels, account);
+                let on = rewrite_for(&text, ME, account, true).unwrap().unwrap_or_else(|| text.clone());
+                let Notify::Line(_, v) = notify_line(&on) else { panic!("unreadable") };
+                // The newest helper, then this app once, and nothing after it.
+                assert_eq!(v[..3], [format!("C:\\Codex_{levels}\\codex-computer-use.exe"), "turn-ended".into(), PREVIOUS.into()]);
+                assert_eq!(serde_json::from_str::<Vec<String>>(&v[3]).unwrap(), ours(ME, account), "{levels} levels");
+                assert_eq!(v.len(), 4);
+                assert!(on.starts_with("model = \"m\"\n") && on.ends_with("\n[agents]\n"), "the rest of the file is untouched");
+                assert_eq!(rewrite_for(&on, ME, account, true).unwrap(), None, "a second look changes nothing");
+                let off = rewrite_for(&text, ME, account, false).unwrap().unwrap();
+                assert_eq!(off.matches("codex-computer-use.exe").count(), 1);
+                assert!(!off.contains("ClaudeAccounts.exe") && !off.contains(PREVIOUS));
+            }
+        }
+        assert_eq!(notify_status(&deep(3, None), ME), NotifyStatus::Nested(6));
+    }
+
+    #[test]
+    fn a_codex_update_around_our_entry_never_starts_a_nest() {
+        // On, then twenty updates, each wrapping what it finds, with this app looking after each.
+        let mut text = rewrite(WITH_HELPER, ME, true).unwrap().unwrap();
+        for n in 0..20 {
+            let Notify::Line(_, v) = notify_line(&text) else { panic!() };
+            let new = [format!("C:\\Codex_{n}\\codex-computer-use.exe"), "turn-ended".into(), PREVIOUS.into(), serde_json::to_string(&v).unwrap()];
+            text = format!("notify = {}\n", serde_json::to_string(&new).unwrap());
+            text = rewrite(&text, ME, true).unwrap().unwrap_or(text);
+            assert_eq!(text.matches("ClaudeAccounts.exe").count(), 1);
+            assert_eq!(text.matches("codex-computer-use.exe").count(), 1);
+            assert!(text.contains(&format!("Codex_{n}")) && text.len() < 300, "{text}");
+        }
+    }
+
+    #[test]
+    fn another_program_in_the_chain_is_kept_once_and_a_wrong_account_is_put_right() {
+        let third = r#"["C:\\x\\beep.exe","a"]"#;
+        let mine = serde_json::json!([ME, "--event", "codex", "--account", "Old", "--then", "C:\\c\\codex-computer-use.exe", "turn-ended", PREVIOUS, third]).to_string();
+        let v = serde_json::json!(["C:\\d\\codex-computer-use.exe", "turn-ended", PREVIOUS, mine]).to_string();
+        let on = rewrite(&format!("notify = {v}\n"), ME, true).unwrap().unwrap();
+        let Notify::Line(_, v) = notify_line(&on) else { panic!() };
+        assert_eq!(serde_json::from_str::<Vec<String>>(&v[3]).unwrap(), [ME, "--event", "codex", "--then", "C:\\x\\beep.exe", "a"]);
+        let off = rewrite(&on, ME, false).unwrap().unwrap();
+        let Notify::Line(_, v) = notify_line(&off) else { panic!() };
+        assert_eq!(v, ["C:\\d\\codex-computer-use.exe", "turn-ended", PREVIOUS, third]);
+        // A kept value that is no list is left as it is, not guessed at.
+        let odd = "notify = [\"C:\\\\d\\\\codex-computer-use.exe\",\"--previous-notify\",\"beep\"]\n";
+        let on = rewrite(odd, ME, true).unwrap().unwrap();
+        assert_eq!(rewrite(&on, ME, true).unwrap(), None);
+        assert_eq!(rewrite(&on, ME, false).unwrap().unwrap(), odd);
     }
 
     #[test]
@@ -909,7 +1074,7 @@ notify = ['C:\Codex\codex-computer-use.exe', "turn-ended", "--previous-notify", 
         assert_eq!(side_kind(&mine), None);
         // No session log: only the Codex app's own client still gets a card.
         let none = Path::new("Z:\\no-codex-home");
-        let id = "01a1417f-ad45-7ea2-9137-0f7d4ee6c6d7";
+        let id = "01a00000-0000-7000-8000-000000000001";
         assert_eq!(side_thread(none, id, "codex_exec"), Some("exec"));
         assert_eq!(side_thread(none, id, "Codex Desktop"), None);
         assert_eq!(side_thread(none, id, ""), None);
@@ -927,13 +1092,13 @@ notify = ['C:\Codex\codex-computer-use.exe', "turn-ended", "--previous-notify", 
     #[test]
     fn the_old_exe_name_is_moved_to_the_new_one() {
         let me = "C:\\Tools\\Hive.exe";
-        // Nested in the helper's chain: only the inner path changes.
+        // Kept by the helper: the inner path changes, and the second copy of the helper goes.
         let on = rewrite(NESTED, me, true).unwrap().unwrap();
         let Notify::Line(_, v) = notify_line(&on) else { panic!("unreadable") };
         assert_eq!(v[0], "C:\\Codex\\codex-computer-use.exe");
         let inner: Vec<String> = serde_json::from_str(&v[3]).unwrap();
         assert_eq!(inner[0], me);
-        assert_eq!(&inner[1..], &["--event", "codex", "--then", "C:\\Codex\\codex-computer-use.exe", "turn-ended"]);
+        assert_eq!(&inner[1..], &["--event", "codex"]);
         assert_eq!(rewrite(&on, me, true).unwrap(), None, "already pointing here: no edit");
         // Direct form.
         let direct = "notify = [\"C:\\\\Tools\\\\ClaudeAccounts.exe\", \"--event\", \"codex\"]\n";
@@ -947,7 +1112,10 @@ notify = ['C:\Codex\codex-computer-use.exe', "turn-ended", "--previous-notify", 
     #[test]
     fn kept_by_the_helper_counts_as_on() {
         assert!(matches!(notify_line(NESTED), Notify::Line(_, ref v) if hooked(v, ME)));
-        assert_eq!(rewrite(NESTED, ME, true).unwrap(), None, "already on: no edit, no fight with the helper");
+        // The helper would run this app, and this app the helper again: written flat once, then left alone.
+        let on = rewrite(NESTED, ME, true).unwrap().unwrap();
+        assert_eq!(on, "model = \"m\"\nnotify = [\"C:\\\\Codex\\\\codex-computer-use.exe\",\"turn-ended\",\"--previous-notify\",\"[\\\"C:\\\\\\\\Tools\\\\\\\\ClaudeAccounts.exe\\\",\\\"--event\\\",\\\"codex\\\"]\"]\n[agents]\n");
+        assert_eq!(rewrite(&on, ME, true).unwrap(), None, "already on: no edit, no fight with the helper");
     }
 
     #[test]
@@ -1002,14 +1170,56 @@ notify = ['C:\Codex\codex-computer-use.exe', "turn-ended", "--previous-notify", 
 }
 
 #[cfg(test)]
+mod newest_logs_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_thread_in_use_again_is_the_newest() {
+        let home = std::env::temp_dir().join(format!("hive-newest-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let now = std::time::SystemTime::now();
+        for (day, hours_ago) in [("01", 0u64), ("08", 9), ("09", 5)] {
+            let dir = home.join("sessions/2026/12").join(day);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = std::fs::File::create(dir.join(format!("rollout-{day}.jsonl"))).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(hours_ago * 3600)).unwrap();
+        }
+        let names: Vec<String> =
+            newest_logs(&home).iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(names, ["rollout-01.jsonl", "rollout-09.jsonl", "rollout-08.jsonl"]);
+    }
+
+    #[test]
+    fn a_log_codex_still_holds_open_counts_by_its_own_time() {
+        use std::io::Write;
+        let day = std::env::temp_dir().join(format!("hive-open-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(&day).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (name, ago) in [("held", 5u32), ("closed", 1)] {
+            let f = std::fs::File::create(day.join(format!("{name}.jsonl"))).unwrap();
+            f.set_modified(std::time::SystemTime::now() - ago * std::time::Duration::from_secs(3600)).unwrap();
+        }
+        let mut held = std::fs::OpenOptions::new().append(true).open(day.join("held.jsonl")).unwrap();
+        held.write_all(b"{}\n").unwrap();
+        held.flush().unwrap();
+        let got = older_by_file(std::slice::from_ref(&day));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(got[0].1.ends_with("held.jsonl") && got[0].0 > hour_ago, "{got:?}");
+    }
+}
+
+#[cfg(test)]
 mod thread_id_tests {
     use super::is_thread_id;
 
     #[test]
     fn only_plain_ids_become_links() {
-        assert!(is_thread_id("01a13db4-1a90-7cd0-b7f3-1515880bec80"));
-        assert!(is_thread_id("01A13DB4"));
-        for bad in ["", "1234567", "01a1;calc", "../01a13db4", "--user-data-dir", "01a13db4 x", "01a1/3db4-aa", &"a".repeat(65), "01a13db4
+        assert!(is_thread_id("01a00000-0000-7000-8000-000000000002"));
+        assert!(is_thread_id("01A00000"));
+        for bad in ["", "1234567", "01a1;calc", "../01a00000", "--user-data-dir", "01a00000 x", "01a0/0000-aa", &"a".repeat(65), "01a00000
 "] {
             assert!(!is_thread_id(bad), "{bad:?} should be refused");
         }

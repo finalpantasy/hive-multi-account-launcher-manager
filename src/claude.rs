@@ -41,18 +41,26 @@ pub fn profiles_root(cfg: &Config) -> PathBuf {
     if r.is_empty() { env_path("USERPROFILE").join("ClaudeProfiles") } else { PathBuf::from(r) }
 }
 
-/// The Store app keeps the normal profile in its LocalCache; %APPDATA%\Claude
-/// is only what the app itself sees.
+/// Where the normal profile can live, newest place first. Since late 2026 the Store app keeps it in
+/// %LOCALAPPDATA%\Claude-Data; before that in its LocalCache (now left with only a marker file);
+/// %APPDATA%\Claude is only what the app itself sees.
 fn default_dirs() -> Vec<PathBuf> {
     vec![
+        env_path("LOCALAPPDATA").join("Claude-Data").join(PACKAGE_FAMILY),
         env_path("LOCALAPPDATA").join("Packages").join(PACKAGE_FAMILY).join("LocalCache").join("Roaming").join("Claude"),
         env_path("APPDATA").join("Claude"),
     ]
 }
 
+/// The one in use: the first with a config.json (a place Claude moved out of still exists, nearly
+/// empty), else the first that exists.
+fn pick_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().find(|d| d.join("config.json").is_file()).or_else(|| dirs.iter().find(|d| d.exists())).cloned()
+}
+
 pub fn data_dir(cfg: &Config, a: &Account) -> PathBuf {
     if a.default_profile {
-        default_dirs().into_iter().find(|d| d.exists()).unwrap_or_else(|| env_path("APPDATA").join("Claude"))
+        pick_dir(&default_dirs()).unwrap_or_else(|| env_path("APPDATA").join("Claude"))
     } else {
         profiles_root(cfg).join(&a.name)
     }
@@ -84,6 +92,14 @@ pub fn is_running(cfg: &Config, a: &Account) -> bool {
     } else {
         lock_held(&data_dir(cfg, a))
     }
+}
+
+/// Seconds this account's window has been open; None while it is closed. Claude makes the lock file
+/// as it starts.
+pub fn open_for(cfg: &Config, a: &Account) -> Option<u64> {
+    let dirs = if a.default_profile { default_dirs() } else { vec![data_dir(cfg, a)] };
+    let dir = dirs.iter().find(|d| lock_held(d))?;
+    std::fs::metadata(dir.join("lockfile")).ok()?.modified().ok()?.elapsed().ok().map(|d| d.as_secs())
 }
 
 fn log_file(cfg: &Config, a: &Account) -> Option<PathBuf> {
@@ -317,6 +333,8 @@ pub fn latest_sample(cfg: &Config, a: &Account) -> Option<u64> {
 /// Set planUsageLastTrayOpenAt in a Claude config.json, changing nothing else in
 /// the file (a one-time backup is kept). Never creates the file.
 fn mark_tray_opened(path: &Path, ms: u64) -> Result<(), String> {
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let before = stamp(path);
     let text = std::fs::read_to_string(path).map_err(|_| "no config.json yet, skipped".to_string())?;
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(b) => ("\u{feff}", b),
@@ -324,6 +342,10 @@ fn mark_tray_opened(path: &Path, ms: u64) -> Result<(), String> {
     };
     if !serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v.is_object()) {
         return Err("config.json doesn't parse, skipped".into());
+    }
+    // Already marked within the hour: nothing to gain, and no reason to rewrite Claude's file.
+    if tray_opened_in(body).is_some_and(|old| old <= ms && ms - old < TRAY_FRESH_MS) {
+        return Ok(());
     }
     let new = match body.find(TRAY_OPEN_KEY) {
         Some(i) => {
@@ -356,8 +378,28 @@ fn mark_tray_opened(path: &Path, ms: u64) -> Result<(), String> {
     if !backup.exists() {
         std::fs::copy(path, &backup).map_err(|e| format!("couldn't back up config.json: {e}"))?;
     }
-    let tmp = path.with_extension("json.usage-check.tmp");
-    std::fs::write(&tmp, format!("{bom}{new}")).map_err(|e| e.to_string())?;
+    replace_if_unchanged(path, before, &stamp, format!("{bom}{new}").as_bytes())
+}
+
+/// A value this recent (ms) is left as it is.
+const TRAY_FRESH_MS: u64 = 3_600_000;
+
+/// The planUsageLastTrayOpenAt number in a config.json body, if it has one.
+fn tray_opened_in(body: &str) -> Option<u64> {
+    let i = body.find(TRAY_OPEN_KEY)? + TRAY_OPEN_KEY.len();
+    let rest = body[i..].trim_start().strip_prefix(':')?.trim_start();
+    rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+/// Write `bytes` over `path` through a temp file, but only if the file still has the size and
+/// time it had when it was read (`before`): if Claude changed it meanwhile, its change wins.
+fn replace_if_unchanged(path: &Path, before: Option<(u64, Option<std::time::SystemTime>)>, stamp: &dyn Fn(&Path) -> Option<(u64, Option<std::time::SystemTime>)>, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("json.usage-check.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    if stamp(path) != before {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("config.json changed while editing, skipped".into());
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
@@ -494,7 +536,7 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// Chat record files in this account's sidebar folder, with their size and time.
 /// Only the folder the app really uses: the default profile has a stale copy too.
-fn chat_files(cfg: &Config, a: &Account) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+pub fn chat_files(cfg: &Config, a: &Account) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     let root = data_dir(cfg, a).join("claude-code-sessions");
     std::fs::read_dir(&root).into_iter().flatten().flatten() // <account>
         .flat_map(|acct| std::fs::read_dir(acct.path()).into_iter().flatten().flatten()) // <org>
@@ -507,7 +549,7 @@ fn chat_files(cfg: &Config, a: &Account) -> Vec<(PathBuf, u64, std::time::System
 
 /// One chat record. Each record is large, but the fields needed are almost
 /// always in its first couple of KB.
-fn read_chat(p: &Path) -> Option<Chat> {
+pub fn read_chat(p: &Path) -> Option<Chat> {
     let f = std::fs::File::open(p).ok()?;
     let mut f = f.take(32 * 1024);
     // The first 4 KB in full (one read may return less).
@@ -578,8 +620,7 @@ impl ChatCache {
             return;
         }
         let Ok(text) = serde_json::to_vec(self) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        if crate::fsutil::write_atomic(path, &text).is_ok() {
             self.changed = false;
         }
     }
@@ -598,17 +639,50 @@ pub fn chats_cached(cfg: &Config, a: &Account, cache: &mut ChatCache) -> Vec<Cha
 /// to notice that a search is waiting).
 pub fn chats_cached_with(cfg: &Config, a: &Account, cache: &mut ChatCache, each_file: &mut dyn FnMut()) -> Vec<Chat> {
     let old = cache.accounts.remove(&a.name).unwrap_or_default();
-    let mut fresh = std::collections::HashMap::new();
-    let mut out = Vec::new();
+    // Files whose size and time match the cache are taken from it; the rest are read below.
+    let mut rows: Vec<(PathBuf, u64, std::time::SystemTime, Option<Option<Chat>>)> = Vec::new();
+    let mut misses: Vec<usize> = Vec::new();
     for (p, len, time) in chat_files(cfg, a) {
         each_file();
-        let chat = match old.get(&p) {
-            Some((l, t, c)) if *l == len && *t == time => c.clone(),
+        let hit = match old.get(&p) {
+            Some((l, t, c)) if *l == len && *t == time => Some(c.clone()),
             _ => {
                 cache.changed = true;
-                read_chat(&p)
+                misses.push(rows.len());
+                None
             }
         };
+        rows.push((p, len, time, hit));
+    }
+    // Reading changed records is a cold-disk wait per file: several at a time (an empty or
+    // stale cache means every record), put back in file order so the result is unchanged.
+    if !misses.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = if misses.len() < 8 { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8) };
+        let read: Vec<(usize, Option<Chat>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&i) = misses.get(k) else { break };
+                            mine.push((i, read_chat(&rows[i].0)));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (i, c) in read {
+            rows[i].3 = Some(c);
+        }
+    }
+    let mut fresh = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (p, len, time, chat) in rows {
+        let chat = chat.unwrap_or(None);
         out.extend(chat.clone());
         fresh.insert(p, (len, time, chat));
     }
@@ -618,6 +692,21 @@ pub fn chats_cached_with(cfg: &Config, a: &Account, cache: &mut ChatCache, each_
     cache.accounts.insert(a.name.clone(), fresh);
     out.sort_by(|a, b| b.last.cmp(&a.last));
     out
+}
+
+impl ChatCache {
+    /// Every cached chat of the named accounts (account name, chat), newest first: the
+    /// last index, with no disk read, for a search that opens before the files are walked.
+    pub fn snapshot(&self, names: &[String]) -> Vec<(String, Chat)> {
+        let mut out = Vec::new();
+        for n in names {
+            let mut mine: Vec<Chat> = self.accounts.get(n).into_iter().flat_map(|m| m.values().filter_map(|(_, _, c)| c.clone())).collect();
+            mine.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id)));
+            out.extend(mine.into_iter().map(|c| (n.clone(), c)));
+        }
+        out.sort_by(|a, b| b.1.last.cmp(&a.1.last));
+        out
+    }
 }
 
 /// Title of one chat, reading only its own record.
@@ -987,6 +1076,29 @@ mod chat_read_tests {
 }
 
 #[cfg(test)]
+mod default_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_claude_moved_to_wins_over_an_emptied_one() {
+        let root = std::env::temp_dir().join(format!("hive-default-dirs-{}", std::process::id()));
+        let dirs: Vec<PathBuf> = ["new", "package", "roaming"].iter().map(|d| root.join(d)).collect();
+        std::fs::create_dir_all(&dirs[1]).unwrap();
+        std::fs::create_dir_all(&dirs[2]).unwrap();
+        std::fs::write(dirs[1].join(".user-data-left"), "x").unwrap();
+        assert_eq!(pick_dir(&dirs), Some(dirs[1].clone()), "no config anywhere: the first that exists");
+        std::fs::write(dirs[2].join("config.json"), "{}").unwrap();
+        assert_eq!(pick_dir(&dirs), Some(dirs[2].clone()), "a marker-only folder never wins over a real one");
+        std::fs::create_dir_all(&dirs[0]).unwrap();
+        std::fs::write(dirs[0].join("config.json"), "{}").unwrap();
+        assert_eq!(pick_dir(&dirs), Some(dirs[0].clone()), "the new place wins over a stale old config");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(pick_dir(&dirs), None);
+        assert!(default_dirs()[0].ends_with(Path::new("Claude-Data").join(PACKAGE_FAMILY)));
+    }
+}
+
+#[cfg(test)]
 mod usage_check_tests {
     use super::*;
 
@@ -1020,6 +1132,34 @@ mod usage_check_tests {
     }
 
     #[test]
+    fn a_recent_mark_is_not_rewritten_and_an_old_one_is() {
+        let fresh = "{\n\t\"planUsageLastTrayOpenAt\": 1792000000000\n}";
+        let (r, after) = run("fresh", Some(fresh));
+        assert!(r.is_ok());
+        assert_eq!(after.unwrap(), fresh, "123 ms old: file untouched");
+        let older = "{\n\t\"planUsageLastTrayOpenAt\": 1791990000000\n}";
+        let (_, after) = run("older", Some(older));
+        assert_ne!(after.unwrap(), older, "10000 s old: marked again");
+    }
+
+    #[test]
+    fn a_file_changed_after_it_was_read_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("ca-usage-check-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, "{\"a\": 1}").unwrap();
+        let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        let before = stamp(&p);
+        std::fs::write(&p, "{\"claude\": \"wrote this\"}").unwrap(); // Claude's own change
+        let r = replace_if_unchanged(&p, before, &stamp, b"{\"mine\": 1}");
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"claude\": \"wrote this\"}");
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn leaves_missing_or_broken_files_alone() {
         let (r, after) = run("missing", None);
         assert!(r.is_err() && after.is_none(), "never creates config.json");
@@ -1029,3 +1169,44 @@ mod usage_check_tests {
     }
 }
 
+
+#[cfg(test)]
+mod chat_snapshot_tests {
+    use super::*;
+
+    fn chat(id: &str, last: u64) -> Option<Chat> {
+        Some(Chat { id: id.into(), title: format!("t {id}"), last, archived: false, cli: String::new() })
+    }
+
+    #[test]
+    fn snapshot_is_newest_first_across_accounts_and_skips_no_chat_records() {
+        let mut c = ChatCache::default();
+        let t = std::time::UNIX_EPOCH;
+        let mut a = std::collections::HashMap::new();
+        a.insert(PathBuf::from("a1"), (1, t, chat("a1", 10)));
+        a.insert(PathBuf::from("a2"), (1, t, chat("a2", 30)));
+        a.insert(PathBuf::from("a3"), (1, t, None));
+        let mut b = std::collections::HashMap::new();
+        b.insert(PathBuf::from("b1"), (1, t, chat("b1", 20)));
+        c.accounts.insert("A".into(), a);
+        c.accounts.insert("B".into(), b);
+        let ids: Vec<(String, String)> = c.snapshot(&["A".into(), "B".into(), "Gone".into()]).into_iter().map(|(n, x)| (n, x.id)).collect();
+        assert_eq!(ids, vec![("A".into(), "a2".into()), ("B".into(), "b1".into()), ("A".into(), "a1".into())]);
+    }
+
+    #[test]
+    fn chat_records_are_read_back_from_small_files() {
+        let dir = std::env::temp_dir().join(format!("ca-chat-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for i in 0..40u64 {
+            let p = dir.join(format!("local_{i}.json"));
+            std::fs::write(&p, format!("{{\"title\":\"chat {i}\",\"lastActivityAt\":{},\"cliSessionId\":\"s{i}\"}}", 1_000 + i * 7 % 13)).unwrap();
+            files.push(p);
+        }
+        let one: Vec<Option<Chat>> = files.iter().map(|p| read_chat(p)).collect();
+        assert!(one.iter().all(|c| c.is_some()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -55,6 +55,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::procs;
 use crate::tray;
 use crate::win::{get_clipboard, reg_get_dword, set_clipboard, wide};
 
@@ -64,6 +65,8 @@ use crate::win::{get_clipboard, reg_get_dword, set_clipboard, wide};
 pub enum Kind {
     Claude,
     Codex,
+    Antigravity,
+    Kimi,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +139,9 @@ pub struct Opts {
     pub usage_nudge: String,
     pub notify: bool,
     pub notify_waiting: bool,
+    pub handoff_reminders: bool,
+    pub blink_permission: bool,
+    pub waiting_list: bool,
     pub questions: bool,
     pub codex_alerts: bool,
     pub card_seen: bool,
@@ -192,6 +198,8 @@ const ACCENT: u32 = 0xF57A08;
 /// The same hue, deeper, for the light theme (white text 5.2:1).
 const ACCENT_LIGHT: u32 = 0xC2410C;
 const CODEX: u32 = 0x10A37F;
+const ANTIGRAVITY: u32 = 0x4285F4;
+const KIMI: u32 = 0x1783FF;
 
 fn theme(dark: bool) -> Theme {
     if dark {
@@ -273,6 +281,8 @@ enum Hit {
     Row(usize),
     More(usize),
     Chrome(usize),
+    /// The close button on an open row (index into the rows).
+    Kill(usize),
     OpenAll,
     OpenBest,
     SaveLayout,
@@ -287,6 +297,10 @@ enum Hit {
     Toggle(usize),
     Submit,
     Cancel,
+    /// Edit form: take this account off the list.
+    Remove,
+    /// Add form: switch between a Claude account and a Codex sign-in.
+    SwitchKind,
     Search,
     SearchBox,
     Result(usize),
@@ -332,6 +346,9 @@ enum Sw {
     Codex,
     Notify,
     NotifyWaiting,
+    Handoff,
+    Blink,
+    WaitList,
     Questions,
     CodexAlerts,
     CardSeen,
@@ -529,6 +546,8 @@ struct Form {
     error: String,
     /// Adding an extra Codex sign-in: name and note only, no email or reset.
     codex: bool,
+    /// Editing an account that can come off the list (not the normal Claude profile).
+    removable: bool,
 }
 
 impl Form {
@@ -718,6 +737,8 @@ struct Fly {
     snap: Snapshot,
     /// The Waiting list, loaded when the flyout opens or refreshes (never while painting).
     waiting: Vec<waiting::Item>,
+    /// The "Waiting for you list" switch: off hides the section (it is still tracked in `waiting`).
+    show_waiting: bool,
     hits: Vec<(R, Hit)>,
     field_rects: [R; FIELDS],
     search_rect: R,
@@ -739,6 +760,19 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut Fly) -> R) -> Option<R> {
     FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// The state is held by a caller further up the stack: a window call made while it was held let another
+/// message in. `with` says None then too, which must not be read as "there is no window yet".
+fn busy<T>(state: &RefCell<T>) -> bool {
+    state.try_borrow_mut().is_err()
+}
+
+/// Whether losing focus hides the flyout: only a plain list or search that is not pinned.
+/// `None` (the state is busy being changed, or gone) keeps it: a pinned window must not vanish
+/// because a redraw held the state at that moment.
+fn close_on_blur(state: Option<(bool, bool)>) -> bool {
+    state.is_some_and(|(plain_view, pinned)| plain_view && !pinned)
 }
 
 const CLASS: &str = "HiveFlyout";
@@ -991,7 +1025,7 @@ unsafe fn place(f: &mut Fly) {
         return;
     }
     f.h = match &f.view {
-        View::List => list_height(&f.snap, &f.waiting),
+        View::List => list_height(&f.snap, f.shown_waiting()),
         View::Form(form) => form_height(form),
         View::Search(_) => SEARCH_H,
         View::Tidy(_) => TIDY_H,
@@ -1119,6 +1153,7 @@ unsafe fn create() -> Option<HWND> {
             view: View::List,
             snap: Snapshot::default(),
             waiting: Vec::new(),
+            show_waiting: false,
             hits: Vec::new(),
             field_rects: [R::default(); FIELDS],
             search_rect: R::default(),
@@ -1150,6 +1185,12 @@ fn pinned() -> bool {
 }
 
 fn show_view(view: View) {
+    // Hive opened twice in a row: placing the window let the second request in. Making a second window
+    // here ended the app ("RefCell already borrowed", 2026-12-22). The first request is showing it.
+    if FLY.with(busy) {
+        crate::log("panel: already opening, second request skipped");
+        return;
+    }
     let typed = with(|f| match &mut f.view {
         View::Options(o) => o.commit(),
         _ => None,
@@ -1161,6 +1202,7 @@ fn show_view(view: View) {
         let Some(h) = h else { return };
         let snap = tray::snapshot();
         let wait = if matches!(view, View::List) { waiting::current() } else { Vec::new() };
+        let show_wait = tray::waiting_list();
         let is_form = matches!(view, View::Form(_) | View::Search(_) | View::Options(_));
         let want_pinned = snap.pinned;
         let restyle = with(|f| f.mode_pinned != Some(want_pinned)).unwrap_or(true);
@@ -1173,6 +1215,7 @@ fn show_view(view: View) {
             f.view = view;
             f.snap = snap;
             f.waiting = wait;
+            f.show_waiting = show_wait;
             f.hover = None;
             f.pressed = None;
             f.focus = None;
@@ -1227,9 +1270,11 @@ pub fn open_form(edit: Option<&str>) {
             focus: 0,
             error: String::new(),
             codex: false,
+            removable: false,
         },
         Some(name) => {
             let Some(a) = tray::account(name) else { return };
+            let removable = !a.default_profile;
             let mut nb = TextBox::with(&a.name);
             nb.read_only = true;
             Form {
@@ -1239,6 +1284,7 @@ pub fn open_form(edit: Option<&str>) {
                 focus: 1,
                 error: String::new(),
                 codex: false,
+                removable,
             }
         }
     };
@@ -1247,8 +1293,29 @@ pub fn open_form(edit: Option<&str>) {
 
 /// The Add form for an extra Codex sign-in.
 pub fn open_codex_form() {
-    let form = Form { edit: None, boxes: Default::default(), toggles: [false, false, true], focus: 0, error: String::new(), codex: true };
+    let form = Form { edit: None, boxes: Default::default(), toggles: [false, false, true], focus: 0, error: String::new(), codex: true, removable: false };
     show_view(View::Form(Box::new(form)));
+}
+
+/// Add form only: flip between a Claude account and a Codex sign-in, keeping the
+/// name and note already typed. Adding the wrong kind is easy to do and hard to undo.
+fn switch_form_kind(form: &mut Form) {
+    if !form.add_mode() {
+        return;
+    }
+    form.codex = !form.codex;
+    form.toggles = if form.codex { [false, false, true] } else { [true, false, true] };
+    form.error.clear();
+    if !form.focusable().contains(&form.focus) {
+        form.focus = 0;
+    }
+}
+
+/// Free what the flyout and the dashboard draw with while the process is still whole (see WM_DESTROY in the tray).
+pub fn release_for_exit() {
+    hide();
+    with(|f| f.gfx = None);
+    dash::close();
 }
 
 pub fn hide() {
@@ -1281,9 +1348,11 @@ pub fn refresh() {
     }
     let snap = tray::snapshot();
     let wait = waiting::current();
+    let show_wait = tray::waiting_list();
     let h = with(|f| {
         f.snap = snap;
         f.waiting = wait;
+        f.show_waiting = show_wait;
         keep_focus_valid(f);
         unsafe { place(f) };
         f.hwnd
@@ -1372,8 +1441,15 @@ pub fn render_preview(opts: Opts, dir: &std::path::Path) -> Vec<String> {
         cases.push((name.into(), View::Options(Box::new(Options { tab, scroll, ..Options::new() })), opts.clone(), None));
     }
     cases.push(("list".into(), View::List, opts.clone(), None));
+    // The close button, shown on a hovered open row (a Claude row, then a Codex row).
+    let demo_rows = crate::demo::snapshot(opts.clone(), false, None).rows;
+    cases.push(("list-close-claude".into(), View::List, opts.clone(), Some(Hit::Kill(0))));
+    if let Some(i) = demo_rows.iter().position(|r| r.kind == Kind::Codex) {
+        cases.push(("list-close-codex".into(), View::List, opts.clone(), Some(Hit::Kill(i))));
+    }
     // Keyboard focus on a waiting row (the second one: a card chat under its coordinator).
     cases.push(("list-focus".into(), View::List, opts.clone(), None));
+    cases.push(("list-waiting-off".into(), View::List, opts.clone(), None));
     cases.push(("tidy".into(), View::Tidy(Box::new(sample_tidy())), opts.clone(), Some(Hit::TidyRow(1))));
     for scale in [1.0f32, 1.5] {
         for (name, view, o, hover) in &cases {
@@ -1399,6 +1475,7 @@ pub fn render_preview(opts: Opts, dir: &std::path::Path) -> Vec<String> {
                 view,
                 snap,
                 waiting: demo_wait.clone(),
+                show_waiting: name != "list-waiting-off",
                 hits: Vec::new(),
                 field_rects: [R::default(); FIELDS],
                 search_rect: R::default(),
@@ -1444,7 +1521,7 @@ pub fn render_preview(opts: Opts, dir: &std::path::Path) -> Vec<String> {
         let text = "Which of the two layouts should I use for the settings page? A is denser, B has more room.";
         let h = card_height(text, true, true);
         let (w, hp) = ((CARD_W * scale).round() as i32, (h * scale).round() as i32);
-        let v = CardView { title: "Work has a question", text, badge: Some(("W", 0xC9922E)), primary: Some("Open chat"), stay: 0, left: 0, hover: None, count: 1, snooze: true, mute: true };
+        let v = CardView { title: "Work has a question", text, badge: Some(("W", 0xC9922E)), primary: Some("Open chat"), stay: 0, left: 0, hover: None, count: 1, snooze: true, mute: true, perm: None };
         if let Some(px) = draw_card_pixels(&v, scale, w, hp) {
             let file = dir.join(format!("card-ask-{}-{w}x{hp}.bgra", (scale * 100.0) as u32));
             if std::fs::write(&file, px).is_ok() {
@@ -1452,7 +1529,47 @@ pub fn render_preview(opts: Opts, dir: &std::path::Path) -> Vec<String> {
             }
         }
     }
-    for (view, name) in [(0, "dashboard"), (1, "memory"), (2, "memory-review")] {
+    // A permission card at both ends of the pulse, and a normal "needs you" card beside it.
+    for (file, perm, title, text) in [
+        ("card-perm-bright", Some(true), "Team needs your permission", "Fix the ride queue pathing\nClaude needs your permission to use Bash"),
+        ("card-perm-dim", Some(false), "Team needs your permission", "Fix the ride queue pathing\nClaude needs your permission to use Bash"),
+        ("card-needs-normal", None, "Team needs you", "Fix the ride queue pathing\nWaiting for you."),
+    ] {
+        let h = card_height(text, true, true);
+        let (w, hp) = (CARD_W.round() as i32, h.round() as i32);
+        let v = CardView { title, text, badge: Some(("T", 0xC9922E)), primary: Some("Open chat"), stay: 0, left: 0, hover: None, count: 1, snooze: true, mute: true, perm };
+        if let Some(px) = draw_card_pixels(&v, 1.0, w, hp) {
+            let file = dir.join(format!("{file}-100-{w}x{hp}.bgra"));
+            if std::fs::write(&file, px).is_ok() {
+                made.push(file.display().to_string());
+            }
+        }
+    }
+    // Antigravity alert cards: the chat's title and nothing else.
+    for (title, text, file) in [("Antigravity needs you", "Fix the ride queue pathing", "card-agy-needs"), ("Antigravity finished", "Add a staff break room to the park", "card-agy-done")] {
+        let h = card_height(text, true, true);
+        let (w, hp) = (CARD_W.round() as i32, h.round() as i32);
+        let v = CardView { title, text, badge: Some(("Ag", 0x4285F4)), primary: Some("Open chat"), stay: 0, left: 0, hover: None, count: 1, snooze: true, mute: true, perm: None };
+        if let Some(px) = draw_card_pixels(&v, 1.0, w, hp) {
+            let file = dir.join(format!("{file}-100-{w}x{hp}.bgra"));
+            if std::fs::write(&file, px).is_ok() {
+                made.push(file.display().to_string());
+            }
+        }
+    }
+    // Kimi Code alert cards: the chat's title and nothing else.
+    for (title, text, file) in [("Kimi Code needs you", "Tune the ticket booth queue sim", "card-kimi-needs"), ("Kimi Code finished", "Refactor the park layout loader", "card-kimi-done")] {
+        let h = card_height(text, true, true);
+        let (w, hp) = (CARD_W.round() as i32, h.round() as i32);
+        let v = CardView { title, text, badge: Some(("Km", KIMI)), primary: Some("Open Kimi Code"), stay: 0, left: 0, hover: None, count: 1, snooze: true, mute: true, perm: None };
+        if let Some(px) = draw_card_pixels(&v, 1.0, w, hp) {
+            let file = dir.join(format!("{file}-100-{w}x{hp}.bgra"));
+            if std::fs::write(&file, px).is_ok() {
+                made.push(file.display().to_string());
+            }
+        }
+    }
+    for (view, name) in [(0, "dashboard"), (1, "memory"), (2, "memory-review"), (3, "used")] {
         for scale in [1.0f32, 1.5] {
             if let Some((w, h, px)) = dash::render_sample(scale, view) {
                 let file = dir.join(format!("{name}-{}-{w}x{h}.bgra", (scale * 100.0) as u32));
@@ -1615,8 +1732,13 @@ impl Fly {
 
     /// The Waiting section; returns the height it took (0 when nothing waits). Paints from
     /// `self.waiting` only: no file reads here.
+    /// The Waiting items the flyout shows: none while the list is switched off.
+    fn shown_waiting(&self) -> &[waiting::Item] {
+        waiting::visible(self.show_waiting, &self.waiting)
+    }
+
     fn draw_waiting(&self, p: &Painter, t: &Theme, hits: &mut Vec<(R, Hit)>, top: f32) -> f32 {
-        if self.waiting.is_empty() {
+        if self.shown_waiting().is_empty() {
             return 0.0;
         }
         let plan = waiting::plan(&self.waiting);
@@ -1680,6 +1802,7 @@ impl Fly {
                     let subc = match (w.why, dim) {
                         (_, true) => t.text3,
                         (waiting::Why::Done, _) => t.text3,
+                        (waiting::Why::Permission, _) => perm_colors(true).1,
                         _ => t.amber,
                     };
                     p.text(&sub, &p.g.tiny, R::new(tx, r.t + 21.0, r.r - 10.0, r.t + 36.0), subc, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -1710,7 +1833,7 @@ impl Fly {
 
     fn draw_row(&self, p: &Painter, t: &Theme, hits: &mut Vec<(R, Hit)>, i: usize, row: &Row, y: f32) {
         let r = R::new(PAD, y, W - PAD, y + row_height(row));
-        let row_hot = matches!(self.hover, Some(Hit::Row(j) | Hit::More(j) | Hit::Chrome(j)) if j == i);
+        let row_hot = matches!(self.hover, Some(Hit::Row(j) | Hit::More(j) | Hit::Chrome(j) | Hit::Kill(j)) if j == i);
         let focused = self.kb_used && self.focus == Some(waiting::Slot::Row(i));
         p.fill(r, 8.0, if row_hot || focused { t.card_hover } else { t.card });
         if focused {
@@ -1722,6 +1845,8 @@ impl Fly {
         let (label, base) = match row.kind {
             // An extra Codex sign-in wears its tag color, like its taskbar badge.
             Kind::Codex => (">_".to_string(), self.snap.palette.iter().find(|(n, _)| *n == row.name && n != "Codex").map_or(CODEX, |(_, c)| *c)),
+            Kind::Antigravity => ("Ag".to_string(), ANTIGRAVITY),
+            Kind::Kimi => ("Km".to_string(), KIMI),
             Kind::Claude => (initials(&row.name), self.snap.palette.iter().find(|(n, _)| *n == row.name).map_or(AVATARS[name_hash(&row.name) % AVATARS.len()], |(_, c)| *c)),
         };
         let mut col = hex(base, 1.0);
@@ -1779,6 +1904,12 @@ impl Fly {
         let cb = R::new(r.r - 74.0, cy - 16.0, r.r - 42.0, cy + 16.0);
         if row_hot || focused {
             icon_button(p, t, hits, self.hover, Hit::More(i), mb, "\u{E712}", t.text);
+        }
+        // Close this window and free its memory (asks first): shown on hover, for open windows only.
+        if row.running && (row_hot || focused) {
+            let kx = if row.kind == Kind::Claude { r.r - 108.0 } else { r.r - 74.0 };
+            let kb = R::new(kx, cy - 16.0, kx + 32.0, cy + 16.0);
+            icon_button(p, t, hits, self.hover, Hit::Kill(i), kb, "\u{E7E8}", t.red);
         }
         if row.kind == Kind::Claude && (row.chrome || row_hot) {
             let c = if row.chrome { t.accent } else { t.text3 };
@@ -1848,6 +1979,12 @@ fn draw_form(p: &Painter, t: &Theme, form: &Form, h: f32, hover: Option<Hit>, ca
     let submit = R::new(W - PAD - 100.0, by, W - PAD, by + 34.0);
     button(p, t, hits, hover, Hit::Cancel, cancel, "Cancel", false);
     button(p, t, hits, hover, Hit::Submit, submit, if form.add_mode() { "Add" } else { "Save" }, true);
+    let left = R::new(PAD, by, cancel.l - 8.0, by + 34.0);
+    if form.add_mode() {
+        button(p, t, hits, hover, Hit::SwitchKind, left, if form.codex { "Claude instead" } else { "Codex instead" }, false);
+    } else if form.removable {
+        button(p, t, hits, hover, Hit::Remove, left, "Remove...", false);
+    }
     if form.focus == F_CANCEL {
         p.stroke(cancel.inset(-2.0, -2.0), 7.0, t.accent, 2.0);
     }
@@ -2077,13 +2214,20 @@ fn key_down(k: u16) -> bool {
 /// Things to do after the state borrow is released (they may run modal loops).
 enum After {
     Nothing,
+    Remove(String),
     Open(String),
     OpenCodex(String),
+    OpenAntigravity,
+    AntigravityMore(i32, i32),
+    OpenKimi,
+    KimiMore(i32, i32),
     OpenAll,
     SaveLayout,
     RestoreLayout,
     More(String, i32, i32),
     CodexMore(String, i32, i32),
+    /// The row's close button: ask, then close that app's window.
+    Close(procs::App),
     Chrome(String),
     SkipWait,
     Pin,
@@ -2119,7 +2263,7 @@ fn client_to_screen(f: &Fly, r: R) -> (i32, i32) {
 /// (`waiting::slots`). Tab and Down go forward, Shift+Tab and Up back, both wrapping. Enter or
 /// Space acts like a click on the focused control; Delete dismisses just the focused waiting row.
 fn list_key(f: &mut Fly, vk: u16, shift: bool) -> After {
-    let order = waiting::slots(&f.waiting, &waiting::plan(&f.waiting), f.snap.rows.len());
+    let order = waiting::slots(f.shown_waiting(), &waiting::plan(f.shown_waiting()), f.snap.rows.len());
     match vk {
         VK_ESCAPE => After::Hide,
         VK_TAB | VK_DOWN | VK_UP => {
@@ -2152,7 +2296,7 @@ fn list_key(f: &mut Fly, vk: u16, shift: bool) -> After {
 /// After the list reloads: a focus whose row is gone (dismissed all, opened elsewhere) moves to the first account row.
 fn keep_focus_valid(f: &mut Fly) {
     if let Some(cur) = &f.focus {
-        let order = waiting::slots(&f.waiting, &waiting::plan(&f.waiting), f.snap.rows.len());
+        let order = waiting::slots(f.shown_waiting(), &waiting::plan(f.shown_waiting()), f.snap.rows.len());
         if !order.contains(cur) {
             f.focus = order.into_iter().find(|s| matches!(s, waiting::Slot::Row(_)));
         }
@@ -2165,6 +2309,8 @@ fn click(f: &mut Fly, hit: Hit) -> After {
     match hit {
         Hit::Row(i) => match row(i) {
             Some((Kind::Codex, n)) => After::OpenCodex(n),
+            Some((Kind::Antigravity, _)) => After::OpenAntigravity,
+            Some((Kind::Kimi, _)) => After::OpenKimi,
             Some((Kind::Claude, n)) => After::Open(n),
             None => After::Nothing,
         },
@@ -2172,11 +2318,20 @@ fn click(f: &mut Fly, hit: Hit) -> After {
             let (x, y) = client_to_screen(f, rect);
             match row(i) {
                 Some((Kind::Codex, n)) => After::CodexMore(n, x, y),
+                Some((Kind::Antigravity, _)) => After::AntigravityMore(x, y),
+                Some((Kind::Kimi, _)) => After::KimiMore(x, y),
                 Some((Kind::Claude, n)) => After::More(n, x, y),
                 None => After::Nothing,
             }
         }
         Hit::Chrome(i) => row(i).map_or(After::Nothing, |(_, n)| After::Chrome(n)),
+        Hit::Kill(i) => match row(i) {
+            Some((Kind::Codex, n)) => After::Close(procs::App::Codex(n)),
+            Some((Kind::Antigravity, _)) => After::Close(procs::App::Antigravity),
+            Some((Kind::Kimi, _)) => After::Close(procs::App::Kimi),
+            Some((Kind::Claude, n)) => After::Close(procs::App::Claude(n)),
+            None => After::Nothing,
+        },
         Hit::OpenAll => After::OpenAll,
         Hit::SaveLayout => After::SaveLayout,
         Hit::Dashboard => After::Dashboard,
@@ -2217,6 +2372,16 @@ fn click(f: &mut Fly, hit: Hit) -> After {
             After::List
         }
         Hit::Submit => After::Submit,
+        Hit::Remove => match &f.view {
+            View::Form(form) => form.edit.clone().map_or(After::Nothing, After::Remove),
+            _ => After::Nothing,
+        },
+        Hit::SwitchKind => {
+            if let View::Form(form) = &mut f.view {
+                switch_form_kind(form);
+            }
+            After::Nothing
+        }
         Hit::Field(k) => {
             if let View::Form(form) = &mut f.view {
                 form.focus = k;
@@ -2446,6 +2611,20 @@ fn run_after(a: After) {
         After::RestoreLayout => tray::restore_layout(),
         After::More(n, x, y) => tray::account_menu(hwnd(), &n, x, y),
         After::CodexMore(n, x, y) => tray::codex_menu(hwnd(), x, y, &n),
+        After::Close(app) => {
+            tray::close_app_confirmed(hwnd(), app);
+            refresh();
+        }
+        After::OpenAntigravity => {
+            tray::open_antigravity();
+            done();
+        }
+        After::AntigravityMore(x, y) => tray::antigravity_menu(hwnd(), x, y),
+        After::OpenKimi => {
+            tray::open_kimi();
+            done();
+        }
+        After::KimiMore(x, y) => tray::kimi_menu(hwnd(), x, y),
         After::Chrome(n) => {
             tray::chrome_here(&n);
             refresh();
@@ -2459,6 +2638,11 @@ fn run_after(a: After) {
         After::List => show_view(View::List),
         After::Hide => hide(),
         After::Submit => submit(),
+        After::Remove(name) => {
+            if tray::remove_account(hwnd(), &name) {
+                show_view(View::List);
+            }
+        }
         After::Search(q) => open_search(&q),
         After::Options => show_view(View::Options(Box::new(Options::new()))),
         After::Opt(o) => {
@@ -2789,7 +2973,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if (wp & 0xffff) == 0 {
                 // Lost focus: the list closes like a Windows flyout; a pinned window
                 // or a half-filled form stays.
-                let close = with(|f| matches!(f.view, View::List | View::Search(_)) && !f.snap.pinned).unwrap_or(true);
+                let close = close_on_blur(with(|f| (matches!(f.view, View::List | View::Search(_)), f.snap.pinned)));
                 if close {
                     hide();
                 }
@@ -3176,9 +3360,12 @@ fn tab_rows(tab: u8, v: &Opts) -> Vec<ORow> {
             r.push(ORow::Switch("A chat finishes", Sw::Notify, v.notify, None));
             r.push(ORow::Switch("A chat needs me", Sw::NotifyWaiting, v.notify_waiting, None));
             if v.notify_waiting {
+                r.push(ORow::Switch("Blink permission requests", Sw::Blink, v.blink_permission, Some("A card that asks for your permission pulses until you deal with it. Off keeps the same highlight, steady. Always steady when Windows animations are off.")));
                 r.push(ORow::Switch("A reply ends in a question", Sw::Questions, v.questions, None));
                 r.push(ORow::Switch("Codex alerts", Sw::CodexAlerts, v.codex_alerts, Some("Replaces Codex's own notifications (its permission prompts stay). Turning this off puts Codex's settings back.")));
             }
+            r.push(ORow::Switch("Handoff reminders", Sw::Handoff, v.handoff_reminders, Some("Cards and notes that say a chat is getting long and it is time to hand off. Off by default. A card that says a worker went quiet stays on either way.")));
+            r.push(ORow::Switch("Waiting for you list", Sw::WaitList, v.waiting_list, Some("The list of chats that are waiting for you in the flyout. Off hides it; Hive keeps tracking, so turning it on shows it at once. Cards are not affected.")));
         }
         _ => {
             let heads: [(&'static str, Option<&'static str>); 3] = [
@@ -3444,6 +3631,9 @@ fn apply_opt(o: OptHit) {
             Sw::Codex => c.codex.enabled = !c.codex.enabled,
             Sw::Notify => c.toggle_alert(true),
             Sw::NotifyWaiting => c.toggle_alert(false),
+            Sw::Handoff => c.handoff_reminders = !c.handoff_reminders,
+            Sw::Blink => c.blink_permission = !c.blink_permission,
+            Sw::WaitList => c.waiting_list = !c.waiting_list,
             Sw::Questions => c.alert_questions = !c.alert_questions,
             Sw::CardSeen => c.close_card_on_open = !c.close_card_on_open,
             Sw::CodexAlerts => {}
@@ -3673,6 +3863,9 @@ pub struct CardView<'a> {
     pub snooze: bool,
     /// With `snooze`: also "Mute until I open it" (only chats whose opening Hive can see).
     pub mute: bool,
+    /// A permission request: Some(bright) draws the amber border and header band, and `bright`
+    /// is the pulse phase (steady cards stay bright).
+    pub perm: Option<bool>,
 }
 
 const CARD_TEXT_L: f32 = 62.0;
@@ -3795,6 +3988,12 @@ pub unsafe fn draw_card(mem: windows_sys::Win32::Graphics::Gdi::HDC, rc: &RECT, 
             let t = theme(is_dark());
             // Thin, so the frosted blur behind shows through.
             p.fill(R::new(0.0, 0.0, CARD_W, h), 0.0, if is_dark() { hex(0x161412, 0.22) } else { hex(0xF6F4F2, 0.30) });
+            if let Some(bright) = v.perm {
+                let (band, edge) = perm_colors(bright);
+                p.fill(R::new(0.0, 0.0, CARD_W, 46.0), 0.0, band);
+                p.fill(R::new(0.0, 0.0, CARD_W, 5.0), 0.0, edge);
+                p.stroke(R::new(1.5, 1.5, CARD_W - 1.5, h - 1.5), 0.0, edge, 3.0);
+            }
             // The whole card is clickable (it does the main action).
             hits.push(([0.0, 0.0, CARD_W, h], CardHit::Body));
             // Badge: the account's color and initials, like its row and window tag.
@@ -3985,6 +4184,7 @@ mod waiting_key_tests {
             view: View::List,
             snap,
             waiting: waiting::demo(),
+            show_waiting: true,
             hits: Vec::new(),
             field_rects: [R::default(); FIELDS],
             search_rect: R::default(),
@@ -4024,6 +4224,7 @@ mod waiting_key_tests {
             chat(&f, "card 14: Fix the login bug"),
             chat(&f, "card 15: Rebuild the search index"),
             chat(&f, "Trip planning"),
+            chat(&f, "card 21: Ship the invoice export"),
             chat(&f, "card 7: Refactor the importer"),
             chat(&f, "card 8: Add unit tests"),
         ];
@@ -4122,5 +4323,45 @@ mod waiting_key_tests {
         f.waiting.clear();
         keep_focus_valid(&mut f);
         assert_eq!(f.focus, Some(Slot::Row(0)));
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_open_during_the_first_is_skipped() {
+        assert!(!FLY.with(busy));
+        FLY.with(|c| {
+            let _held = c.borrow_mut();
+            assert!(FLY.with(busy));
+            assert!(hwnd().is_null(), "busy looks like no window");
+            show_view(View::List); // panicked before
+        });
+        assert!(!FLY.with(busy));
+        assert!(FLY.with(|c| c.borrow().is_none()), "no window was made");
+    }
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::close_on_blur;
+
+    #[test]
+    fn a_pinned_or_busy_flyout_stays_when_focus_is_lost() {
+        assert!(close_on_blur(Some((true, false))), "plain unpinned list closes");
+        assert!(!close_on_blur(Some((true, true))), "pinned stays");
+        assert!(!close_on_blur(Some((false, false))), "a form stays");
+        assert!(!close_on_blur(None), "state busy (borrowed): stays, was hidden before");
+    }
+}
+
+/// A permission card's header band and border colors: amber, brighter at one end of the pulse.
+pub(crate) fn perm_colors(bright: bool) -> (C, C) {
+    if bright {
+        (hex(0xFFB000, 0.55), hex(0xFFB000, 1.0))
+    } else {
+        (hex(0xB45309, 0.35), hex(0xC2410C, 1.0))
     }
 }

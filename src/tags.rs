@@ -55,6 +55,8 @@ struct Tag {
     covered: bool,
     /// Its own taskbar button, and the color its icon was drawn in.
     marked: Option<(crate::taskbar::Marked, u32)>,
+    /// The window already checked for a leftover mark from a crashed tray (the check opens a property store).
+    stale_checked: HWND,
 }
 
 struct State {
@@ -416,6 +418,10 @@ unsafe extern "system" fn win_event(_hook: HWINEVENTHOOK, event: u32, hwnd: HWND
             let appeared = with(|s| window_event(s, event, hwnd)).flatten();
             if let Some(name) = appeared {
                 appeared_window(&name);
+            } else if event == EVENT_OBJECT_SHOW {
+                if let Some(pid) = untracked_codex(hwnd) {
+                    crate::tray::codex_window_seen(pid);
+                }
             }
             // Any program's top-level window opening or closing (a popup, a screenshot overlay) can cover a tag.
             if event != EVENT_OBJECT_DESTROY && !hwnd.is_null() && GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow() {
@@ -441,8 +447,28 @@ fn account_of_window(hwnd: HWND) -> Option<String> {
     let exe = procs::image_path(pid)?;
     let stem = std::path::Path::new(&exe).file_stem()?.to_string_lossy().to_ascii_lowercase();
     // The Codex app is ChatGPT.exe (its window shows Codex); codex.exe is the CLI.
-    let codex_app = stem == "chatgpt" && exe.to_ascii_lowercase().contains("\\windowsapps\\openai.codex_");
-    (stem == "codex" || codex_app).then(|| "Codex".to_string())
+    (stem == "codex" || is_codex_app(&exe)).then(|| "Codex".to_string())
+}
+
+fn is_codex_app(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    exe.ends_with("\\chatgpt.exe") && exe.contains("\\windowsapps\\openai.codex_")
+}
+
+/// The process of a main window of the Codex app that has no tag yet. The cheap tests come first: this runs for every
+/// window any program shows.
+fn untracked_codex(hwnd: HWND) -> Option<u32> {
+    if hwnd.is_null() || unsafe { GetAncestor(hwnd, GA_PARENT) != GetDesktopWindow() || IsWindowVisible(hwnd) == 0 } {
+        return None;
+    }
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
+    if !String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin_") {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (with(|s| s.tags.iter().any(|t| t.pid == pid)) == Some(false) && procs::image_path(pid).is_some_and(|exe| is_codex_app(&exe))).then_some(pid)
 }
 
 /// A Claude window showed, hid or closed. Returns the account whose window was just found.
@@ -597,7 +623,7 @@ pub fn sync(cfg: &Config) {
             if !target.is_null() {
                 appeared.push(name.clone());
             }
-            s.tags.push(Tag { name: name.clone(), rgb, pid, target, hwnd, size: (0, 0, 0), shown: false, covered: false, marked: None });
+            s.tags.push(Tag { name: name.clone(), rgb, pid, target, hwnd, size: (0, 0, 0), shown: false, covered: false, marked: None, stale_checked: null_mut() });
         }
         // A renamed account keeps its pid but its tag text must change: recreate on mismatch is rare, so only the colors/names follow the config.
         let (on, separate) = (s.on, s.separate);
@@ -631,7 +657,8 @@ pub fn sync(cfg: &Config) {
             }
             t.place(on, true);
             t.sync_taskbar(separate);
-            if !separate && t.marked.is_none() && !t.target.is_null() {
+            if !separate && t.marked.is_none() && !t.target.is_null() && t.stale_checked != t.target {
+                t.stale_checked = t.target;
                 crate::taskbar::clear_stale(t.target);
             }
         }
@@ -677,6 +704,18 @@ fn set_hooks(s: &mut State, tracking: bool) {
                 UnhookWinEvent(h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod codex_window_tests {
+    use super::is_codex_app;
+
+    #[test]
+    fn only_the_codex_app_is_taken_for_codex() {
+        assert!(is_codex_app(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1_x64__abc\app\ChatGPT.exe"));
+        assert!(!is_codex_app(r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.0_x64__abc\app\ChatGPT.exe"));
+        assert!(!is_codex_app(r"C:\Users\x\.codex\bin\codex.exe"));
     }
 }
 

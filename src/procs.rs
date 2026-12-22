@@ -72,7 +72,7 @@ pub fn image_path(pid: u32) -> Option<String> {
 }
 
 /// The process's command line (ProcessCommandLineInformation, Windows 8.1+).
-fn command_line(pid: u32) -> Option<String> {
+pub(crate) fn command_line(pid: u32) -> Option<String> {
     let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let mut need = 0u32;
     unsafe { NtQueryInformationProcess(h, 60, null_mut(), 0, &mut need) };
@@ -92,13 +92,39 @@ fn command_line(pid: u32) -> Option<String> {
     out
 }
 
-fn private_bytes(pid: u32) -> u64 {
+pub(crate) fn private_bytes(pid: u32) -> u64 {
     let Some(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return 0 };
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let ok = unsafe { GetProcessMemoryInfo(h, &mut c as *mut _ as *mut _, c.cb) } != 0;
     unsafe { CloseHandle(h) };
     if ok { c.PrivateUsage as u64 } else { 0 }
+}
+
+/// The caller's own ancestors (nearest first, itself included) read straight from their
+/// handles: a few calls instead of a snapshot of every process (50 ms with ~1,000 of them).
+/// Stops at the first process that cannot be opened.
+pub fn ancestor_procs(pid: u32) -> Vec<Proc> {
+    let mut out: Vec<Proc> = Vec::new();
+    let mut cur = pid;
+    while out.len() < 40 && !out.iter().any(|p| p.pid == cur) {
+        let Some(h) = open(cur, PROCESS_QUERY_LIMITED_INFORMATION) else { break };
+        // PROCESS_BASIC_INFORMATION: { status, peb, affinity, priority, pid, parent pid } (6 words)
+        let mut info = [0usize; 6];
+        let ok = unsafe { NtQueryInformationProcess(h, 0, info.as_mut_ptr() as *mut c_void, 48, null_mut()) } >= 0;
+        unsafe { CloseHandle(h) };
+        if !ok {
+            break;
+        }
+        let ppid = info[5] as u32;
+        let name = image_path(cur).and_then(|p| p.rsplit('\\').next().map(str::to_string)).unwrap_or_default();
+        out.push(Proc { pid: cur, ppid, name });
+        if ppid == 0 {
+            break;
+        }
+        cur = ppid;
+    }
+    out
 }
 
 /// The value of `--user-data-dir=` in a command line, quoted or not.
@@ -123,6 +149,40 @@ fn same_dir(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && norm(a) == norm(b)
 }
 
+/// The folder a Claude main process really runs from, read off its helper processes
+/// (GPU, renderer): Claude can switch itself to another folder after it starts, for
+/// example its third-party gateway folder (%LOCALAPPDATA%\Claude-3p), while the main
+/// process still carries the --user-data-dir it was started with. None: no helper yet.
+fn helper_dir(pid: u32, procs: &[Proc]) -> Option<String> {
+    procs
+        .iter()
+        .filter(|c| c.ppid == pid && c.name.eq_ignore_ascii_case("claude.exe"))
+        .filter_map(|c| command_line(c.pid))
+        .filter(|cmd| cmd.contains("--type=") && !cmd.contains("--type=crashpad"))
+        .find_map(|cmd| user_data_dir(&cmd))
+}
+
+/// Accounts whose window was started for them but runs from another folder:
+/// (account name, the folder it really uses). Claude does this when it hands the
+/// launch to its third-party gateway mode, so the window is not that account at all.
+pub fn redirected(cfg: &Config, procs: &[Proc]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for p in procs.iter().filter(|p| p.name.eq_ignore_ascii_case("claude.exe")) {
+        let Some(cmd) = command_line(p.pid) else { continue };
+        if cmd.contains("--type=") {
+            continue;
+        }
+        let Some(dir) = user_data_dir(&cmd) else { continue };
+        let Some(a) = cfg.accounts.iter().find(|a| !a.default_profile && same_dir(&dir, &claude::data_dir(cfg, a).to_string_lossy())) else {
+            continue;
+        };
+        if let Some(real) = helper_dir(p.pid, procs).filter(|real| !same_dir(real, &dir)) {
+            out.push((a.name.clone(), real));
+        }
+    }
+    out
+}
+
 /// The main Claude process of each open account (by account name).
 pub fn main_pids(cfg: &Config, procs: &[Proc]) -> HashMap<String, u32> {
     let mut out = HashMap::new();
@@ -137,6 +197,12 @@ pub fn main_pids(cfg: &Config, procs: &[Proc]) -> HashMap<String, u32> {
             continue; // renderer, GPU and helper processes
         }
         let dir = user_data_dir(&cmd);
+        // Started for an account but switched to another folder: not that account's window.
+        if let Some(d) = &dir {
+            if helper_dir(p.pid, procs).is_some_and(|real| !same_dir(&real, d)) {
+                continue;
+            }
+        }
         let owner = cfg.accounts.iter().find(|a| match &dir {
             None => a.default_profile,
             Some(d) => !a.default_profile && same_dir(d, &claude::data_dir(cfg, a).to_string_lossy()),
@@ -205,7 +271,7 @@ fn started_pid(pid: u32) -> u64 {
 /// never updates an orphan's parent id and reuses ids, so a child only counts
 /// if it started after its parent. Nothing in `skip` (this app, the other
 /// accounts' windows) is included, nor anything under it.
-fn tree(procs: &[Proc], root: u32, skip: &[u32]) -> Vec<(u32, u64)> {
+pub(crate) fn tree(procs: &[Proc], root: u32, skip: &[u32]) -> Vec<(u32, u64)> {
     let mut out = vec![(root, started_pid(root))];
     let mut i = 0;
     while i < out.len() {
@@ -254,11 +320,25 @@ pub fn activity(cfg: &Config) -> HashMap<String, (usize, u64)> {
         let all = tree(&procs, pid, &[std::process::id()]);
         out.entry(name).or_insert((0, all.iter().map(|(p, _)| cpu(*p)).sum()));
     }
+    // Antigravity: its processes' CPU lights the dashboard pod; chats loaded are not counted.
+    let agy: Vec<u32> = procs
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("Antigravity.exe") || (p.name.eq_ignore_ascii_case("language_server.exe") && procs.iter().any(|q| q.pid == p.ppid && q.name.eq_ignore_ascii_case("Antigravity.exe"))))
+        .map(|p| p.pid)
+        .collect();
+    if cfg.antigravity.enabled && !agy.is_empty() {
+        out.insert("Antigravity".to_string(), (0, agy.iter().map(|p| cpu(*p)).sum()));
+    }
+    // Kimi Code: every `Kimi Code.exe` process (Electron's helpers share the name).
+    let kimi: Vec<u32> = procs.iter().filter(|p| p.name.eq_ignore_ascii_case("Kimi Code.exe")).map(|p| p.pid).collect();
+    if cfg.kimi.enabled && !kimi.is_empty() {
+        out.insert("Kimi Code".to_string(), (0, kimi.iter().map(|p| cpu(*p)).sum()));
+    }
     out
 }
 
 /// What a tree walk from `keep` must stay out of: this app and the other accounts' windows.
-fn skip_list(mains: &HashMap<String, u32>, keep: u32) -> Vec<u32> {
+pub(crate) fn skip_list(mains: &HashMap<String, u32>, keep: u32) -> Vec<u32> {
     let mut v: Vec<u32> = mains.values().copied().filter(|&p| p != keep).collect();
     v.push(std::process::id());
     v
@@ -308,12 +388,62 @@ pub fn quit(cfg: &Config, a: &Account) -> Result<(), String> {
     let procs = list();
     let mains = main_pids(cfg, &procs);
     let pid = *mains.get(&a.name).ok_or_else(|| format!("{} isn't open.", a.name))?;
+    let idx = cfg.accounts.iter().position(|x| x.name == a.name).unwrap_or(usize::MAX);
+    close_tree(&procs, pid, &skip_list(&mains, pid), Some(idx))
+}
+
+/// An AI app window that the flyout's close button can end.
+#[derive(Clone, Debug, PartialEq)]
+pub enum App {
+    /// A Claude account (by its name in the settings).
+    Claude(String),
+    /// The Codex app: "Codex" or an extra sign-in's name.
+    Codex(String),
+    Antigravity,
+    Kimi,
+}
+
+/// The main (window) process of an Electron app called `image` (`Antigravity.exe`): the one
+/// without `--type=` on its command line (renderers, GPU and utility helpers have it).
+fn electron_main(procs: &[Proc], image: &str) -> Option<u32> {
+    procs
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(image))
+        .find(|p| command_line(p.pid).is_some_and(|c| !c.contains("--type=")))
+        .map(|p| p.pid)
+}
+
+/// Close an AI app's window for real, the way `quit` does for a Claude account: ask it to end
+/// like at sign-out, then end what is left, by process id only (never by name). Blocking.
+pub fn close_app(cfg: &Config, app: &App) -> Result<(), String> {
+    match app {
+        App::Claude(name) => {
+            let acc = cfg.accounts.iter().find(|a| &a.name == name).ok_or_else(|| format!("{name} isn't in the list."))?;
+            quit(cfg, acc)
+        }
+        App::Codex(name) => {
+            let procs = list();
+            let pid = *codex_pids(cfg, &procs).get(name).ok_or_else(|| format!("{name} isn't open."))?;
+            close_tree(&procs, pid, &[std::process::id()], None)
+        }
+        App::Antigravity | App::Kimi => {
+            let (label, image) = if *app == App::Kimi { ("Kimi Code", "Kimi Code.exe") } else { ("Antigravity", "Antigravity.exe") };
+            let procs = list();
+            let pid = electron_main(&procs, image).ok_or_else(|| format!("{label} isn't open."))?;
+            close_tree(&procs, pid, &[std::process::id()], None)
+        }
+    }
+}
+
+/// End `pid` and what it started (never anything in `skip`). `tray_idx`: the account's index,
+/// told to the tray first so Keep running does not reopen a window closed on purpose.
+fn close_tree(procs: &[Proc], pid: u32, skip: &[u32], tray_idx: Option<usize>) -> Result<(), String> {
     // Hold handles from the start: a handle pins the process, so a process id
     // reused after exit can never point us at an unrelated program.
     let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
     let main = open(pid, access).ok_or("Couldn't reach its window.")?;
     let mut handles: Vec<HANDLE> = vec![main];
-    for (p, born) in tree(&procs, pid, &skip_list(&mains, pid)).into_iter().skip(1) {
+    for (p, born) in tree(procs, pid, skip).into_iter().skip(1) {
         let Some(h) = open(p, access) else { continue };
         if started(h) == born {
             handles.push(h);
@@ -321,7 +451,9 @@ pub fn quit(cfg: &Config, a: &Account) -> Result<(), String> {
             unsafe { CloseHandle(h) }; // that id belongs to a different process now
         }
     }
-    tell_tray(WM_QUITTING, cfg.accounts.iter().position(|x| x.name == a.name).unwrap_or(usize::MAX));
+    if let Some(i) = tray_idx {
+        tell_tray(WM_QUITTING, i);
+    }
     unsafe {
         let mut f = Find { pid, windows: Vec::new() };
         EnumWindows(Some(collect), &mut f as *mut Find as LPARAM);
@@ -372,6 +504,39 @@ fn tell_tray(msg: u32, wp: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_tree_ends_the_process_and_its_child_but_not_a_bystander() {
+        // cmd (the "window" process) runs ping as its child; a second ping is the bystander.
+        let mut app = std::process::Command::new("cmd").args(["/c", "ping -n 120 127.0.0.1 >nul & ver >nul"]).stdout(std::process::Stdio::null()).spawn().expect("spawn cmd");
+        let mut other = std::process::Command::new("ping").args(["-n", "120", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().expect("spawn ping");
+        let find_child = |procs: &[Proc]| procs.iter().find(|p| p.ppid == app.id() && p.name.eq_ignore_ascii_case("PING.EXE")).map(|p| p.pid);
+        let mut procs = list();
+        for _ in 0..200 {
+            if find_child(&procs).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            procs = list();
+        }
+        let child = find_child(&procs);
+        assert!(child.is_some(), "cmd should have started a ping child");
+        close_tree(&procs, app.id(), &[std::process::id()], None).expect("close");
+        let t = std::time::Instant::now();
+        while t.elapsed().as_secs() < 5 && app.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(app.try_wait().unwrap().is_some(), "the app process must be gone");
+        let alive = |pid: u32| list().iter().any(|p| p.pid == pid && p.name.eq_ignore_ascii_case("PING.EXE"));
+        // Ending is not instant on a busy PC.
+        while t.elapsed().as_secs() < 20 && alive(child.unwrap()) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!alive(child.unwrap()), "its child must be gone too");
+        assert!(other.try_wait().unwrap().is_none(), "an unrelated process must survive");
+        let _ = other.kill();
+        let _ = other.wait();
+    }
 
     #[test]
     fn user_data_dir_is_read_exactly() {

@@ -26,6 +26,8 @@ pub enum Why {
     Ask,
     /// Claude needs you (permission, input).
     Needs,
+    /// Claude asks permission to use a tool (steady highlight, no pulse in the list).
+    Permission,
     /// A finished turn.
     Done,
 }
@@ -35,6 +37,7 @@ impl Why {
         match self {
             Why::Ask => "question",
             Why::Needs => "needs you",
+            Why::Permission => "needs permission",
             Why::Done => "finished",
         }
     }
@@ -102,6 +105,7 @@ pub fn build(
     for (key, ev) in newest {
         let why = match ev.kind.as_str() {
             "ask" => Why::Ask,
+            "notify" if events::permission_tool(&ev.kind, &ev.message).is_some() => Why::Permission,
             "notify" => Why::Needs,
             "stop" | "codex" => Why::Done,
             _ => continue,
@@ -424,6 +428,11 @@ fn parse_quiet(text: &str, now_ms: u64) -> (Pairs, Pairs) {
 }
 
 /// Made-up chats for `--render` and `--demo`.
+/// The items the flyout draws, counts and tabs through: all of them, or none when the list is off.
+pub fn visible(on: bool, items: &[Item]) -> &[Item] {
+    if on { items } else { &[] }
+}
+
 pub fn demo() -> Vec<Item> {
     let now = crate::time::now();
     let it = |account: &str, id: &str, title: &str, why: Why, mins: u64, quiet: Quiet| Item {
@@ -440,6 +449,7 @@ pub fn demo() -> Vec<Item> {
         it("Work", "a2", "card 14: Fix the login bug", Why::Done, 5, Quiet::No),
         it("Work", "a3", "card 15: Rebuild the search index", Why::Needs, 9, Quiet::Snoozed),
         it("Personal", "b1", "Trip planning", Why::Needs, 22, Quiet::No),
+        it("Personal", "b2", "card 21: Ship the invoice export", Why::Permission, 2, Quiet::No),
         it("Side", "c1", "card 7: Refactor the importer", Why::Done, 41, Quiet::Muted),
         it("Side", "c2", "card 8: Add unit tests", Why::Done, 55, Quiet::No),
     ]
@@ -447,6 +457,19 @@ pub fn demo() -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_list_off_hides_every_row_but_keeps_the_items() {
+        let items = demo();
+        assert!(!items.is_empty());
+        assert_eq!(visible(true, &items).len(), items.len());
+        assert!(visible(false, &items).is_empty());
+        // No rows: no plan lines, no Tab stops other than the account rows.
+        assert!(plan(visible(false, &items)).entries.is_empty());
+        assert_eq!(slots(visible(false, &items), &plan(visible(false, &items)), 3), slots(&[], &plan(&[]), 3));
+        // The permission demo row says so.
+        assert!(items.iter().any(|i| i.why == Why::Permission && i.why.label() == "needs permission"));
+    }
+
     #[test]
     fn replayed_write_is_atomic_prunes_old_entries_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("hive-wait-replayed-{}", std::process::id()));

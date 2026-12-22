@@ -21,6 +21,8 @@ pub struct Plan {
     pub add: Vec<PathBuf>,
     pub already_there: usize,
     pub archived: usize,
+    /// The target account, so `apply` can check again that it is still closed.
+    pub target: Option<(Config, Account)>,
 }
 
 pub fn is_work(a: &Account) -> bool {
@@ -113,7 +115,20 @@ pub fn plan(cfg: &Config, from: &Account, to: &Account, include_work: bool, only
     let dst = active_folder(&claude::profile_dirs(cfg, to)).ok_or_else(|| {
         format!("{} has no chat list yet. Open it once and start any chat, then try again.", to.name)
     })?;
-    Ok(plan_folders(&src, &dst, only))
+    let mut p = plan_folders(&src, &dst, only);
+    p.target = Some((cfg.clone(), to.clone()));
+    Ok(p)
+}
+
+/// The target may have been opened since the plan was made (the confirm box can sit open):
+/// refuse then, because an open account rewrites its chat list from memory.
+fn check_closed(plan: &Plan, is_open: impl Fn(&Config, &Account) -> bool) -> Result<(), String> {
+    match &plan.target {
+        Some((cfg, to)) if is_open(cfg, to) => {
+            Err(format!("{} was opened since the plan was made. Close it first, then try again.", to.name))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn root() -> PathBuf {
@@ -143,26 +158,43 @@ pub fn apply_in(plan: &Plan, root: &Path, stamp: u64) -> Result<String, String> 
     let dir = root.join(stamp.to_string());
     copy_dir(&plan.to, &dir.join("backup")).map_err(|e| format!("Couldn't back up the target list: {e}"))?;
     let mut added: Vec<String> = Vec::new();
+    // The undo list is written before the first copy and after each one, so a move that
+    // stops halfway (disk full, file locked) can still be undone.
+    let write_manifest = |added: &Vec<String>| {
+        let account = plan.target.as_ref().map(|(_, a)| a.name.clone());
+        let manifest = serde_json::json!({ "target": plan.to.display().to_string(), "account": account, "added": added });
+        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap_or_default())
+            .map_err(|e| format!("Couldn't write the undo list: {e}"))
+    };
+    write_manifest(&added)?;
     for f in &plan.add {
         let dest = plan.to.join(f.file_name().unwrap_or_default());
         if dest.exists() {
             continue;
         }
-        fs::copy(f, &dest).map_err(|e| format!("Couldn't copy {}: {e}", f.display()))?;
+        fs::copy(f, &dest).map_err(|e| {
+            format!("Couldn't copy {}: {e}. {} chat(s) were copied before that; \"Undo last move\" removes them.", f.display(), added.len())
+        })?;
         added.push(dest.display().to_string());
+        write_manifest(&added)?;
     }
-    let manifest = serde_json::json!({ "target": plan.to.display().to_string(), "added": added });
-    fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap_or_default())
-        .map_err(|e| format!("Copied, but couldn't write the undo list: {e}"))?;
     Ok(format!("Moved {} chat(s). Backup and undo list are in {}.", added.len(), dir.display()))
 }
 
 pub fn apply(plan: &Plan) -> Result<String, String> {
+    check_closed(plan, claude::is_running)?;
     apply_in(plan, &root(), crate::time::now())
 }
 
 /// Remove exactly the files the newest not-yet-undone move added.
 pub fn undo_in(root: &Path) -> Result<String, String> {
+    undo_checked(root, |_| false)
+}
+
+/// Like `undo_in`, but refuses while the account the move wrote to (named in the manifest) is
+/// open, because an open account holds the moved entries in memory and writes them back. The
+/// manifest is marked undone only when every listed file is gone.
+pub fn undo_checked(root: &Path, is_open: impl Fn(&str) -> bool) -> Result<String, String> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(root)
         .map_err(|_| "No moves to undo.".to_string())?
         .filter_map(|e| e.ok())
@@ -173,19 +205,28 @@ pub fn undo_in(root: &Path) -> Result<String, String> {
     let dir = dirs.pop().ok_or_else(|| "No moves to undo.".to_string())?;
     let text = fs::read_to_string(dir.join("manifest.json")).map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let mut removed = 0;
-    for p in v.get("added").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str()) {
-        if fs::remove_file(p).is_ok() {
-            removed += 1;
+    if let Some(name) = v.get("account").and_then(|a| a.as_str()) {
+        if is_open(name) {
+            return Err(format!("{name} is open. Close it first (it keeps its chat list in memory), then undo."));
         }
+    }
+    let (mut removed, mut failed) = (0, 0);
+    for p in v.get("added").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str()) {
+        match fs::remove_file(p) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed += 1,
+        }
+    }
+    if failed > 0 {
+        return Err(format!("Removed {removed} copied chat(s) but {failed} couldn't be removed (locked?). Close Claude and run undo again."));
     }
     fs::rename(dir.join("manifest.json"), dir.join("manifest.undone.json")).map_err(|e| e.to_string())?;
     Ok(format!("Undid the last move: removed {removed} copied chat(s). Your other chats weren't touched."))
 }
 
 pub fn undo(cfg: &Config) -> Result<String, String> {
-    let _ = cfg;
-    undo_in(&root())
+    undo_checked(&root(), |name| cfg.accounts.iter().any(|a| a.name == name && claude::is_running(cfg, a)))
 }
 
 /// One line for the CLI and the menu: what a move would do.
@@ -229,6 +270,36 @@ mod tests {
     }
 
     #[test]
+    fn a_move_that_stops_halfway_can_still_be_undone() {
+        let base = tmp("half");
+        let (from, to, root) = (base.join("from"), base.join("to"), base.join("root"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(from.join("local_1.json"), "{}").unwrap();
+        fs::write(from.join("local_2.json"), "{}").unwrap();
+        let plan = plan_folders(&from, &to, None);
+        assert_eq!(plan.add.len(), 2);
+        fs::remove_file(from.join("local_2.json")).unwrap(); // the second copy will fail
+        let err = apply_in(&plan, &root, 7).unwrap_err();
+        assert!(err.contains("Undo last move"), "{err}");
+        assert!(to.join("local_1.json").exists());
+        undo_in(&root).unwrap();
+        assert!(!to.join("local_1.json").exists(), "the half move is undone");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_refuses_when_the_target_opened_after_the_plan() {
+        let acc = Account { name: "Bo".into(), ..Default::default() };
+        let mut plan = Plan::default();
+        assert!(check_closed(&plan, |_, _| true).is_ok(), "no target recorded: nothing to check");
+        plan.target = Some((Config::default(), acc));
+        assert!(check_closed(&plan, |_, _| false).is_ok());
+        let e = check_closed(&plan, |_, a| a.name == "Bo").unwrap_err();
+        assert!(e.contains("Bo was opened"), "{e}");
+    }
+
+    #[test]
     fn only_limits_to_one_chat() {
         let base = tmp("b");
         let (from, to) = (base.join("from"), base.join("to"));
@@ -238,6 +309,37 @@ mod tests {
         fs::write(from.join("local_b.json"), "{}").unwrap();
         let plan = plan_folders(&from, &to, Some("local_b"));
         assert_eq!(plan.add.len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn card168_undo_refuses_while_target_is_open_and_keeps_manifest_on_failure() {
+        let base = tmp("undo168");
+        let root = base.join("root");
+        let to = base.join("to");
+        fs::create_dir_all(root.join("5")).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let f = to.join("local_1.json");
+        fs::write(&f, "{}").unwrap();
+        let m = serde_json::json!({ "target": to.display().to_string(), "account": "Team", "added": [f.display().to_string()] });
+        fs::write(root.join("5").join("manifest.json"), m.to_string()).unwrap();
+        let err = undo_checked(&root, |n| n == "Team").unwrap_err();
+        assert!(err.contains("is open"), "{err}");
+        assert!(f.exists() && root.join("5").join("manifest.json").exists());
+        // a path that cannot be removed (a non-empty directory) keeps the manifest
+        let stuck = to.join("stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(stuck.join("x"), "1").unwrap();
+        let m = serde_json::json!({ "account": "Team", "added": [stuck.display().to_string(), f.display().to_string()] });
+        fs::write(root.join("5").join("manifest.json"), m.to_string()).unwrap();
+        let err = undo_checked(&root, |_| false).unwrap_err();
+        assert!(err.contains("couldn't be removed"), "{err}");
+        assert!(root.join("5").join("manifest.json").exists(), "not marked undone");
+        // closed and everything removable: already-absent files are fine
+        let m = serde_json::json!({ "account": "Team", "added": [f.display().to_string()] });
+        fs::write(root.join("5").join("manifest.json"), m.to_string()).unwrap();
+        assert!(undo_checked(&root, |_| false).is_ok());
+        assert!(root.join("5").join("manifest.undone.json").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

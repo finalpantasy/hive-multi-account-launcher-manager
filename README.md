@@ -32,10 +32,14 @@ Hive reads Codex's own session logs under `~/.codex/sessions`, so Codex sits in 
 
 - The Codex row shows your plan, credits, weekly usage and exact reset time. Click it to open the Codex app.
 - Codex turns that finish or need you raise the same alert cards as Claude chats.
-- Codex tokens appear in the dashboard next to Claude's, with an estimated cost at OpenAI's API prices. A model with no published price counts in tokens only.
+- Codex tokens appear in the dashboard next to Claude's, with an estimated cost at OpenAI's API prices. A model with no published price counts in tokens only. Older sessions that Codex has compressed (`.jsonl.zst`) count too. Hive reads that history once, newest first, while the dashboard is open, and carries on the next time you open it. A very large history can take an hour or more; the numbers fill in as it goes.
 - Settings > Usage can hide the Codex row, and Settings > Alerts can turn Codex alerts off.
 
 ![The usage settings tab with the Codex usage switch](docs/images/settings-usage.png)
+
+## Antigravity and Kimi Code
+
+If Google Antigravity or Kimi Code is installed, Hive adds a row for it, read from that app's own files on your disk. The row shows open or closed and how many chats work or wait for you. Finished chats and questions raise the same alert cards, and tokens count in the dashboard with an estimated cost at published API prices. These apps keep their usage limits on their servers, so there are no limit bars. Settings can hide each row or turn its alerts off.
 
 ## Alert cards
 
@@ -69,7 +73,11 @@ Settings > General has a switch to start Hive with Windows.
 - Continue a chat in another account when one runs out of usage.
 - Optional alert when an account passes a usage percent you pick, and a daily summary.
 - A limit log (`limits.jsonl`) of each time an account passes 80, 95 and 100 percent.
-- Context alarm: a card when a chat passes 250k and 300k tokens.
+- Optional context reminders: a card when a chat passes 250k and 300k tokens. Off until you turn them on in Settings.
+- A leak watchdog that warns when a program holds a huge number of handles or memory is nearly full. It only watches: ending leftover helper processes is off unless you set `HIVE_ORPHAN_CLEANUP=1`.
+- `Hive.exe --idle` lists chats that have been quiet for hours and the memory each one holds. It changes nothing.
+- An optional Claude Code hook, `Hive.exe --trim-hook`, that shortens very long tool output before the model reads it and saves the full text to a file.
+- An optional chat bridge (`Hive.exe --bridge`) that lets a chat in one app ask a chat in another. Nothing is sent until you bind a route.
 - Optional worker inbox and job queue for people who run many Claude Code chats. Their folders default to `hive-control` next to the exe. Set `HIVE_INBOX_DIR` or `HIVE_QUEUE_DIR` to move them.
 - Shared memory for all your chats, described next.
 
@@ -94,15 +102,14 @@ Hive can keep one folder of plain Markdown notes that every Claude Code and Code
 - `projects\<project>\<note>.md`: notes for one project. Hive rebuilds each folder's `INDEX.md` from the `description:` lines, newest first, so leave the index alone.
 - `shared\<note>.md`: notes that apply to every project.
 - `working\<project>\<list>.md`: to-do lists. A new chat sees the names of the most recent ones.
-- `projects\<project>\digest\`: the daily history Hive collects on its own.
 
-A project is the first folder inside `%USERPROFILE%\dev`, `%USERPROFILE%\Games`, `%USERPROFILE%\.claude\tools` or any folder listed in `HIVE_PROJECT_ROOTS` (separated by `;`). Anywhere else, it is the chat's git repository.
+A project is the first folder inside a `dev` folder at the top of any drive, `%USERPROFILE%\dev`, `%USERPROFILE%\Games`, `%USERPROFILE%\.claude\tools` or any folder listed in `HIVE_PROJECT_ROOTS` (separated by `;`). Anywhere else, it is the chat's git repository.
 
 ### What runs on its own
 
 - At the start of a chat, `--memory start` prints the project's index and the shared index, about 1,000 tokens at most. A resumed chat does not get it twice.
 - When a chat gets long, `--memory prompt` adds one line, at most three times per chat, asking it to save its notes before the context is compacted.
-- Every 30 minutes the tray appends to each project's digest: Claude Desktop's own summary of each chat, pending work from Claude's summaries of long chats, the last reply of each Codex thread, and new handoff files. Once a day it commits the vault to a local git repository, if git is installed.
+- Once a day the tray commits the vault to a local git repository, if git is installed. It is never pushed anywhere.
 - Every output and file has a size cap, and the vault stops growing at 300 MB.
 
 ### Commands
@@ -110,7 +117,7 @@ A project is the first folder inside `%USERPROFILE%\dev`, `%USERPROFILE%\Games`,
 - Search with `Hive.exe --memory search <words>` to get the 10 best matching lines, plus the descriptions of notes they link to with `[[note name]]`.
 - `--memory links <note>` lists what a note links to and what links to it.
 - To find stale notes, run `--memory check [days]`. It reports old notes, broken links, missing paths and likely duplicates, and changes nothing.
-- `--memory harvest` and `--memory index` collect history or rebuild the indexes right away.
+- `--memory commit` and `--memory index` save the vault to its git history or rebuild the indexes right away.
 
 The dashboard's Memory tab shows the vault.
 
@@ -125,7 +132,7 @@ The dashboard's Memory tab shows the vault.
 ## What Hive never touches
 
 - It does not read Claude's sign-in data, cookies or tokens.
-- It makes no network calls at all, so it never contacts claude.ai or any Anthropic or OpenAI server. Everything comes from files already on your disk.
+- It makes no network calls of its own, so it never contacts claude.ai or any Anthropic or OpenAI server. Everything it shows comes from files already on your disk. The optional chat bridge hands a message to the Claude, Codex or Antigravity app you bound, and that app sends it.
 - It does not store passwords.
 - It removes `CLAUDE*` and `ANTHROPIC*` environment variables before it starts a window, so one account's settings cannot leak into another.
 - Chat transcripts are read in place, only to find the last question, the context size and token counts. Nothing is copied off the machine.

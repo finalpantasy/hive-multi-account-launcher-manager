@@ -60,6 +60,30 @@ pub fn snapshot(mut opts: Opts, pinned: bool, pinned_at: Option<[i32; 2]>) -> Sn
         best: false,
         trend: vec![],
     });
+    rows.push(Row {
+        kind: Kind::Antigravity,
+        name: "Antigravity".into(),
+        status: "Open  \u{00B7}  1 waiting for you".into(),
+        running: true,
+        signed_out: false,
+        chrome: false,
+        bars: vec![],
+        note: Some(("1 chat waiting for approval".into(), Tone::Warn)),
+        best: false,
+        trend: vec![],
+    });
+    rows.push(Row {
+        kind: Kind::Kimi,
+        name: "Kimi Code".into(),
+        status: "Open  \u{00B7}  1 working".into(),
+        running: true,
+        signed_out: false,
+        chrome: false,
+        bars: vec![],
+        note: None,
+        best: false,
+        trend: vec![],
+    });
     opts.drive_path = "G:\\My Drive\\Projects".into();
     let names = ["Work", "Personal", "Side project", "Freelance"];
     Snapshot {

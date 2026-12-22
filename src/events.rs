@@ -70,9 +70,15 @@ fn account_in_chain(mains: &HashMap<String, u32>, chain: &[u32]) -> Option<Strin
 /// Which account a chat belongs to: the Claude window above the hook process,
 /// else the profile folder named in the environment.
 fn account_of_caller(cfg: &Config) -> String {
+    // The hook's own ancestors first (a few handle reads); the full process snapshot (50 ms)
+    // and the scan of every claude.exe (about 100 windows) only when none of them is a main window.
+    let near = procs::ancestor_procs(std::process::id());
+    let chain: Vec<u32> = near.iter().map(|p| p.pid).collect();
+    if let Some(n) = account_in_chain(&procs::main_pids(cfg, &near), &chain) {
+        return n;
+    }
     let procs = procs::list();
-    let mains = procs::main_pids(cfg, &procs);
-    if let Some(n) = account_in_chain(&mains, &ancestors(&procs, std::process::id())) {
+    if let Some(n) = account_in_chain(&procs::main_pids(cfg, &procs), &ancestors(&procs, std::process::id())) {
         return n;
     }
     if let Some(dir) = std::env::var_os("CLAUDE_USER_DATA_DIR") {
@@ -84,7 +90,11 @@ fn account_of_caller(cfg: &Config) -> String {
     String::new()
 }
 
-/// The hook's JSON from stdin, if it arrives quickly (a hook must never hang).
+/// Longest wait for a hook's JSON. A busy PC can take seconds to deliver it, and an event without
+/// it has no chat and no message; the shortest hook limit that uses this is 5 s.
+const INPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The hook's JSON from stdin, if it arrives in time (a hook must never hang).
 pub fn hook_input() -> Option<serde_json::Value> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -92,7 +102,13 @@ pub fn hook_input() -> Option<serde_json::Value> {
         let v = serde_json::Deserializer::from_reader(std::io::stdin().lock()).into_iter::<serde_json::Value>().next();
         let _ = tx.send(v.and_then(|r| r.ok()));
     });
-    rx.recv_timeout(std::time::Duration::from_millis(400)).ok().flatten()
+    match rx.recv_timeout(INPUT_WAIT) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::log(&format!("hook input did not arrive within {} s; going on without it", INPUT_WAIT.as_secs()));
+            None
+        }
+    }
 }
 
 /// The `--account` value among this app's own options; what follows --then belongs
@@ -129,7 +145,13 @@ pub fn cli(args: &[String]) {
                 .spawn();
         }
     }
-    let Ok(cfg) = Config::load(&crate::config_path()) else { return };
+    let cfg = match Config::load(&crate::config_path()) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::log(&format!("event lost: {kind}: settings not loaded: {e}"));
+            return;
+        }
+    };
     let mut ev = Event { kind: kind.clone(), at: crate::time::now(), ..Event::default() };
     if kind == "codex" {
         let mut client = String::new();
@@ -209,8 +231,34 @@ pub fn cli(args: &[String]) {
     let Ok(mut line) = serde_json::to_string(&ev) else { return };
     line.push('\n');
     // One write for the whole line, so two hooks finishing at once can't interleave.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path()) {
-        let _ = f.write_all(line.as_bytes());
+    if let Err(e) = append_line(&path(), line.as_bytes()) {
+        crate::log(&format!("event lost: {} from {} could not be written: {e}", ev.kind, if ev.account.is_empty() { "Claude" } else { &ev.account }));
+    }
+    // Event times are taken when the hook starts, so a slow hook would look like a slow tray.
+    let took = crate::time::now().saturating_sub(ev.at);
+    if took >= 2 {
+        crate::log(&format!("slow event hook: {} written {took} s after the hook started", ev.kind));
+    }
+}
+
+const SHARING_VIOLATION: i32 = 32;
+const LOCK_VIOLATION: i32 = 33;
+
+/// Append one whole line. The tray's trim holds the file without write sharing for a few
+/// milliseconds, a virus scan or backup for longer; a sharing violation means "wait and retry"
+/// (about 3 s in all), and any failure is returned so the caller can log the lost event.
+fn append_line(p: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
+    const TRIES: u32 = 300;
+    let mut i = 0;
+    loop {
+        i += 1;
+        match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            Ok(mut f) => return f.write_all(line),
+            Err(e) if matches!(e.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) && i < TRIES => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -235,18 +283,83 @@ pub fn read_since(from: u64) -> (Vec<Event>, u64) {
     (events, from + end as u64)
 }
 
-/// Cut the events file down when it is big (called when the tray starts): keep only the lines
-/// the restart replay can still use (the last `REPLAY_SECS`), through a temp file and a rename.
+/// Cut the events file down when it is big: keep only the lines the restart replay can still
+/// use (the last `REPLAY_SECS`). Called at tray start and then from the tray's poll.
 pub fn trim() {
-    let p = path();
-    if std::fs::metadata(&p).map(|m| m.len() <= 256 * 1024).unwrap_or(true) {
-        return;
+    trim_file(&path(), crate::time::now(), 0);
+}
+
+/// Size over which the file is cut down.
+const TRIM_OVER: u64 = 256 * 1024;
+
+/// Trim `p` in place while holding it open with no write or delete sharing, so a hook that
+/// appends meanwhile waits (see `append_line`) instead of losing its event to a rename.
+/// `consumed` is how far the caller has read; returns where that point sits in the new file
+/// (None when nothing was cut).
+pub fn trim_file(p: &std::path::Path, now: u64, consumed: u64) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if std::fs::metadata(p).map(|m| m.len() <= TRIM_OVER).unwrap_or(true) {
+        return None;
     }
-    let Ok(buf) = std::fs::read(&p) else { return };
-    let kept = trim_text(&String::from_utf8_lossy(&buf), crate::time::now());
-    let tmp = p.with_extension("jsonl.tmp");
-    if std::fs::write(&tmp, kept).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    // FILE_SHARE_READ only: readers may look, nobody may append, rename or delete.
+    // A hook mid-append holds the file with write access, which makes this open fail with a
+    // sharing violation; wait and retry (as `append_line` does) rather than skip the trim.
+    let mut f = None;
+    for i in 0..60 {
+        match std::fs::OpenOptions::new().read(true).write(true).share_mode(1).open(p) {
+            Ok(h) => {
+                f = Some(h);
+                break;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) && i < 59 => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut f = f?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let cut = (consumed as usize).min(buf.len());
+    let cut = buf[..cut].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let head = trim_text(&String::from_utf8_lossy(&buf[..cut]), now);
+    let tail = trim_text(&String::from_utf8_lossy(&buf[cut..]), now);
+    let kept = format!("{head}{tail}");
+    use std::io::Seek;
+    f.set_len(0).ok()?;
+    f.seek(std::io::SeekFrom::Start(0)).ok()?;
+    f.write_all(kept.as_bytes()).ok()?;
+    Some(head.len() as u64)
+}
+
+/// Least time between two rewrites of the events file.
+const TRIM_EVERY_SECS: u64 = 600;
+
+/// Decides when the tray may rewrite the events file: at most once per 10 minutes, and only when
+/// the file is over `TRIM_OVER` and has grown a quarter past what the last trim left.
+#[derive(Default)]
+pub struct TrimGate {
+    last: Option<u64>,
+    kept: u64,
+    /// Rewrites done so far.
+    pub trims: u32,
+}
+
+impl TrimGate {
+    /// Like `trim_file`, but returns None (cheaply) when it is not time yet.
+    pub fn run(&mut self, p: &std::path::Path, now: u64, consumed: u64) -> Option<u64> {
+        if self.last.is_some_and(|t| now.saturating_sub(t) < TRIM_EVERY_SECS) {
+            return None;
+        }
+        let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if len <= TRIM_OVER.max(self.kept + self.kept / 4) {
+            return None;
+        }
+        let at = trim_file(p, now, consumed);
+        self.last = Some(now);
+        self.kept = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        self.trims += 1;
+        at
     }
 }
 
@@ -532,6 +645,22 @@ pub fn chat_key(ev: &Event) -> String {
     }
 }
 
+/// The tool a permission request names: "Claude needs your permission to use Bash" gives
+/// "Bash". Only the `notify` kind counts. A question (`ask`, AskUserQuestion) and the
+/// "waiting for your input" nudge are not permission requests.
+pub fn permission_tool(kind: &str, message: &str) -> Option<String> {
+    if kind != "notify" {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    let at = lower.find("needs your permission to use ")? + "needs your permission to use ".len();
+    let tool = message.get(at..)?.trim().trim_end_matches('.').trim();
+    if tool.is_empty() || tool.eq_ignore_ascii_case("AskUserQuestion") {
+        return None;
+    }
+    Some(tool.to_string())
+}
+
 /// Claude's "waiting for your input" nudge after a finished turn: not a question.
 pub fn idle_nudge(ev: &Event) -> bool {
     ev.kind == "notify" && ev.message.to_ascii_lowercase().contains("waiting for your input")
@@ -543,7 +672,8 @@ pub fn idle_nudge(ev: &Event) -> bool {
 /// One per chat, oldest first.
 pub fn unanswered(events: &[Event], now: u64, dismissed: &HashMap<String, u64>, opened: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut newest: HashMap<String, &Event> = HashMap::new();
-    for ev in events {
+    // The nudge a minute after a question is no news: it must not hide the question.
+    for ev in events.iter().filter(|e| !idle_nudge(e)) {
         let k = chat_key(ev);
         if newest.get(&k).map_or(true, |n| ev.at >= n.at) {
             newest.insert(k, ev);
@@ -553,7 +683,6 @@ pub fn unanswered(events: &[Event], now: u64, dismissed: &HashMap<String, u64>, 
         .into_iter()
         .filter(|(k, ev)| {
             (ev.kind == "notify" || ev.kind == "ask")
-                && !idle_nudge(ev)
                 && now.saturating_sub(ev.at) <= REPLAY_SECS
                 && dismissed.get(k).map_or(true, |&at| ev.at > at)
                 && !opened(ev)
@@ -562,6 +691,20 @@ pub fn unanswered(events: &[Event], now: u64, dismissed: &HashMap<String, u64>, 
         .collect();
     out.sort_by_key(|e| e.at);
     out
+}
+
+/// Most cards a restart brings back one by one; the rest fold into one summary card.
+pub const REPLAY_CARDS: usize = 3;
+
+/// Split replayable events (oldest first) into the newest `REPLAY_CARDS` to show as cards
+/// (still oldest first) and the count of older ones folded into a summary. Permission requests are
+/// folded last: nothing else on screen would show them.
+pub fn split_burst(mut due: Vec<Event>) -> (Vec<Event>, usize) {
+    let extra = due.len().saturating_sub(REPLAY_CARDS);
+    due.sort_by_key(|e| permission_tool(&e.kind, &e.message).is_some());
+    due.drain(..extra);
+    due.sort_by_key(|e| e.at);
+    (due, extra)
 }
 
 fn replayed_path() -> PathBuf {
@@ -624,25 +767,25 @@ fn tally_no_card(map: &mut HashMap<String, NoCard>, cwd: &str, why: &str, now: u
     lines
 }
 
-/// Read-modify-write the counts under a lock file and replace the file by rename; a
+/// Read-modify-write the counts under a lock handle and replace the file by rename; a
 /// missing or damaged file starts empty.
 fn update_no_card(path: &std::path::Path, cwd: &str, why: &str, now: u64) -> Vec<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // The lock is the OS's own: an open handle with no sharing. A second process fails to open
+    // until the holder closes it, and a crashed holder releases it, so no age-based "stale"
+    // delete (which could remove a live lock) is needed. The file itself is left in place.
     let lock = path.with_extension("lock");
     let mut tries = 0;
-    loop {
-        let stale = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().is_some_and(|t| t.elapsed().map_or(false, |e| e.as_secs() > 5));
-        if stale {
-            let _ = std::fs::remove_file(&lock);
-        }
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
-            break;
+    let _guard = loop {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).create(true).share_mode(0).open(&lock) {
+            break f;
         }
         tries += 1;
         if tries > 120 {
             return Vec::new(); // never hold up a hook for long; this turn is not counted
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    };
     let mut map: HashMap<String, NoCard> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let lines = tally_no_card(&mut map, cwd, why, now);
     if let Ok(t) = serde_json::to_vec(&map) {
@@ -665,7 +808,6 @@ fn update_no_card(path: &std::path::Path, cwd: &str, why: &str, now: u64) -> Vec
             let _ = std::fs::remove_file(&tmp);
         }
     }
-    let _ = std::fs::remove_file(&lock);
     lines
 }
 
@@ -719,8 +861,15 @@ pub fn goal_records(text: &str) -> Vec<GoalRec> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TAIL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The end of a transcript as text (the first line may be cut).
 fn transcript_tail(path: &std::path::Path) -> Option<String> {
+    #[cfg(test)]
+    TAIL_READS.with(|c| c.set(c.get() + 1));
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     use std::io::Seek;
@@ -764,6 +913,13 @@ pub fn goal_in(text: &str, at: u64, now: u64) -> Goal {
     }
 }
 
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+thread_local! {
+    /// Transcript size and time at the last read that found no verdict yet, by transcript and event time.
+    static GOAL_PENDING: std::cell::RefCell<HashMap<(String, u64), Stamp>> = std::cell::RefCell::new(HashMap::new());
+}
+
 thread_local! {
     /// Settled verdicts, by transcript and event time, so a chat's file is read once for each.
     static GOAL_SETTLED: std::cell::RefCell<HashMap<(String, u64), Goal>> = std::cell::RefCell::new(HashMap::new());
@@ -771,6 +927,10 @@ thread_local! {
 
 /// The verdict for an event: reads the transcript's end until it is settled.
 pub fn goal_verdict(ev: &Event, now: u64) -> Goal {
+    goal_verdict_with(ev, now, transcript_tail)
+}
+
+fn goal_verdict_with(ev: &Event, now: u64, tail: impl Fn(&std::path::Path) -> Option<String>) -> Goal {
     if !ev.goal {
         return Goal::None;
     }
@@ -778,9 +938,35 @@ pub fn goal_verdict(ev: &Event, now: u64) -> Goal {
     if let Some(g) = GOAL_SETTLED.with(|m| m.borrow().get(&key).copied()) {
         return g;
     }
-    let g = match transcript_tail(std::path::Path::new(&ev.transcript)) {
-        Some(t) => goal_in(&t, ev.at, now),
-        None => Goal::Unknown,
+    // A transcript that has not changed since the last read still has no verdict: skip the 2 MB read (this ran
+    // every 2 s per held goal event, 30 reads a minute each).
+    let stamp = std::fs::metadata(&ev.transcript).ok().map(|m| (m.len(), m.modified().ok()));
+    let unchanged = stamp.is_some() && GOAL_PENDING.with(|m| m.borrow().get(&key) == stamp.as_ref());
+    let g = if unchanged {
+        if now.saturating_sub(ev.at) >= GOAL_WAIT_SECS { Goal::Unknown } else { Goal::Pending }
+    } else {
+        let text = tail(std::path::Path::new(&ev.transcript));
+        let read_ok = text.is_some();
+        let g = match text {
+            Some(t) => goal_in(&t, ev.at, now),
+            None => Goal::Unknown,
+        };
+        GOAL_PENDING.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() > 200 {
+                m.clear();
+            }
+            // A failed read (transient lock) is not cached: the next call reads again.
+            match (&stamp, g) {
+                (Some(s), Goal::Pending | Goal::Unknown) if read_ok => {
+                    m.insert(key.clone(), *s);
+                }
+                _ => {
+                    m.remove(&key);
+                }
+            }
+        });
+        g
     };
     if matches!(g, Goal::Continued | Goal::Ended) {
         GOAL_SETTLED.with(|m| {
@@ -862,6 +1048,17 @@ impl GoalHold {
 mod tests {
     use super::*;
 
+    #[test]
+    fn card_187_permission_requests() {
+        assert_eq!(permission_tool("notify", "Claude needs your permission to use Bash").as_deref(), Some("Bash"));
+        assert_eq!(permission_tool("notify", "Claude needs your permission to use mcp__x__y").as_deref(), Some("mcp__x__y"));
+        assert_eq!(permission_tool("notify", "Claude needs your permission to use AskUserQuestion"), None);
+        assert_eq!(permission_tool("notify", "Claude is waiting for your input"), None);
+        assert_eq!(permission_tool("notify", "Claude needs your permission"), None);
+        assert_eq!(permission_tool("ask", "Claude needs your permission to use Bash"), None);
+        assert_eq!(permission_tool("stop", "Claude needs your permission to use Bash"), None);
+    }
+
     fn ev(kind: &str, session: &str, at: u64) -> Event {
         Event { kind: kind.into(), account: "Personal".into(), session: session.into(), at, ..Default::default() }
     }
@@ -895,7 +1092,101 @@ mod tests {
         assert!(update_no_card(&f, "p", "x", NOW + 60).is_empty());
         let m: HashMap<String, NoCard> = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(m["p"].count, 2);
-        assert!(!f.with_extension("lock").exists());
+        // two threads counting at once lose nothing
+        let (f1, f2) = (f.clone(), f.clone());
+        let t1 = std::thread::spawn(move || (0..20).for_each(|_| drop(update_no_card(&f1, "q", "x", NOW + 70))));
+        let t2 = std::thread::spawn(move || (0..20).for_each(|_| drop(update_no_card(&f2, "q", "x", NOW + 70))));
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let m: HashMap<String, NoCard> = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(m["q"].count, 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn big_file(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hive-gate-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        (dir.join("e.jsonl"), dir)
+    }
+
+    #[test]
+    fn a_thousand_appended_events_cause_at_most_one_rewrite() {
+        let (f, dir) = big_file("ac1");
+        let line = |at: u64, who: &str| format!("{}\n", serde_json::to_string(&ev("ask", who, at)).unwrap());
+        let mut text = String::new();
+        while text.len() < 300 * 1024 {
+            text.push_str(&line(NOW - 100, "local_recent"));
+        }
+        std::fs::write(&f, &text).unwrap();
+        let mut gate = TrimGate::default();
+        let mut consumed = text.len() as u64;
+        for i in 0..1000 {
+            let l = line(NOW - 1, &format!("local_n{i}"));
+            append_line(&f, l.as_bytes()).unwrap();
+            consumed += l.len() as u64;
+            if let Some(at) = gate.run(&f, NOW + i / 10, consumed) {
+                consumed = at;
+            }
+        }
+        assert!(gate.trims <= 1, "{} rewrites", gate.trims);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_gated_trim_the_consumed_point_is_the_next_unread_line() {
+        let (f, dir) = big_file("ac2");
+        let line = |at: u64, who: &str| format!("{}\n", serde_json::to_string(&ev("ask", who, at)).unwrap());
+        let mut text = String::new();
+        while text.len() < 300 * 1024 {
+            text.push_str(&line(NOW - REPLAY_SECS - 100, "local_old"));
+        }
+        for i in 0..5 {
+            text.push_str(&line(NOW - 50, &format!("local_read{i}")));
+        }
+        std::fs::write(&f, &text).unwrap();
+        let consumed = text.len() as u64;
+        append_line(&f, line(NOW - 1, "local_unread").as_bytes()).unwrap();
+        let mut gate = TrimGate::default();
+        let at = gate.run(&f, NOW, consumed).expect("trimmed");
+        let bytes = std::fs::read(&f).unwrap();
+        let rest = String::from_utf8_lossy(&bytes[at as usize..]).to_string();
+        let sessions: Vec<String> = rest.lines().filter_map(|l| serde_json::from_str::<Event>(l).ok()).map(|e| e.session).collect();
+        assert_eq!(sessions, vec!["local_unread".to_string()], "no replay of read lines, no skip of the unread one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_loses_no_event_appended_while_it_runs() {
+        let dir = std::env::temp_dir().join(format!("hive-trim-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("e.jsonl");
+        let line = |at: u64, who: &str| format!("{}
+", serde_json::to_string(&ev("ask", who, at)).unwrap());
+        // 300 KB of old lines that trim drops, plus a recent line already consumed
+        let mut text = String::new();
+        while text.len() < 300 * 1024 {
+            text.push_str(&line(NOW - REPLAY_SECS - 100, "local_old"));
+        }
+        text.push_str(&line(NOW - 5, "local_seen"));
+        std::fs::write(&f, &text).unwrap();
+        let consumed = text.len() as u64;
+        let fw = f.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..300 {
+                append_line(&fw, line(NOW - 1, &format!("local_new{i}")).as_bytes()).unwrap();
+            }
+        });
+        let new_at = trim_file(&f, NOW, consumed);
+        writer.join().unwrap();
+        let got = std::fs::read_to_string(&f).unwrap();
+        let sessions: Vec<String> = got.lines().filter_map(|l| serde_json::from_str::<Event>(l).ok()).map(|e| e.session).collect();
+        assert!(sessions.contains(&"local_seen".to_string()));
+        for i in 0..300 {
+            assert!(sessions.contains(&format!("local_new{i}")), "lost local_new{i}");
+        }
+        assert!(!sessions.contains(&"local_old".to_string()));
+        // the consumed point now sits just after the kept head
+        assert_eq!(new_at, Some(line(NOW - 5, "local_seen").len() as u64));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -920,6 +1211,30 @@ mod tests {
     fn an_opened_chat_does_not_come_back() {
         let e = [ev("notify", "local_a", NOW - 600)];
         assert!(unanswered(&e, NOW, &HashMap::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn restart_burst_is_three_cards_and_one_summary() {
+        let mut e: Vec<Event> = (0..20).map(|i| ev("ask", &format!("local_{i}"), NOW - 1000 + i)).collect();
+        // two chats that already answered (a later stop in the same session)
+        e.push(ev("stop", "local_0", NOW - 10));
+        e.push(ev("stop", "local_1", NOW - 10));
+        let due = unanswered(&e, NOW, &HashMap::new(), |_| false);
+        assert_eq!(due.len(), 18, "answered sessions are skipped");
+        let (cards, folded) = split_burst(due);
+        assert_eq!(cards.len(), 3);
+        assert_eq!(folded, 15);
+        assert_eq!(cards.iter().map(|c| c.session.as_str()).collect::<Vec<_>>(), vec!["local_17", "local_18", "local_19"]);
+        // A permission request older than the others is still a card of its own.
+        let mut perm = ev("notify", "local_p", NOW - 2000);
+        perm.message = "Claude needs your permission to use Bash".into();
+        let mut due = vec![perm];
+        due.extend((0..5).map(|i| ev("ask", &format!("local_{i}"), NOW - 1000 + i)));
+        let (cards, folded) = split_burst(due);
+        assert_eq!(cards.iter().map(|c| c.session.as_str()).collect::<Vec<_>>(), vec!["local_p", "local_3", "local_4"]);
+        assert_eq!(folded, 3);
+        let (c, f) = split_burst(vec![ev("ask", "local_a", NOW - 5)]);
+        assert_eq!((c.len(), f), (1, 0));
     }
 
     #[test]
@@ -989,6 +1304,15 @@ not json
         let old: HashMap<String, u64> = serde_json::from_str(r#"{"local_a": 999000}"#).unwrap();
         assert!(unanswered(&[ev("ask", "local_a", 999000)], NOW, &old, |_| false).is_empty());
         assert_eq!(unanswered(&[ev("ask", "local_a", 999500)], NOW, &old, |_| false).len(), 1);
+    }
+
+    #[test]
+    fn the_idle_nudge_does_not_hide_the_question_before_it() {
+        let ask = ev("ask", "local_a", NOW - 120);
+        let mut n = ev("notify", "local_a", NOW - 60);
+        n.message = "Claude is waiting for your input".into();
+        let left = unanswered(&[ask, n], NOW, &HashMap::new(), |_| false);
+        assert_eq!(left.iter().map(|e| (e.kind.as_str(), e.at)).collect::<Vec<_>>(), [("ask", NOW - 120)]);
     }
 
     #[test]
@@ -1105,6 +1429,43 @@ not json
     }
 
     #[test]
+    fn pending_goal_check_does_not_reread_an_unchanged_transcript() {
+        let path = temp_transcript("pending.jsonl", "{\"type\":\"user\"}\n");
+        let e = goal_ev(&path, 1000);
+        let reads = || TAIL_READS.with(|c| c.get());
+        let r0 = reads();
+        assert_eq!(goal_verdict(&e, 1010), Goal::Pending);
+        for i in 0..20 {
+            assert_eq!(goal_verdict(&e, 1011 + i), Goal::Pending);
+        }
+        assert_eq!(reads() - r0, 1, "unchanged file read once");
+        // Past the wait with no change: Unknown, still without a read.
+        assert_eq!(goal_verdict(&e, 1000 + GOAL_WAIT_SECS + 1), Goal::Unknown);
+        assert_eq!(reads() - r0, 1);
+        // The transcript grows with the verdict: read again and settle.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&goal_line("1970-01-01T00:20:10.000Z", "\"met\":false,\"sentinel\":true,\"condition\":\"c\""));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(goal_verdict(&e, 1020), Goal::Continued);
+        assert_eq!(reads() - r0, 2);
+    }
+
+    #[test]
+    fn failed_tail_read_is_not_cached_as_pending() {
+        let path = temp_transcript("readfail.jsonl", "{\"type\":\"user\"}\n");
+        let e = goal_ev(&path, 1000);
+        let calls = std::cell::Cell::new(0);
+        let failing = |_: &std::path::Path| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(goal_verdict_with(&e, 1010, failing), Goal::Unknown);
+        // Same size and time, still inside the wait: must read again, not answer Pending from a stamp.
+        assert_eq!(goal_verdict_with(&e, 1011, failing), Goal::Unknown);
+        assert_eq!(calls.get(), 2, "a failed read leaves no stamp");
+    }
+
+    #[test]
     fn iso_time_parses_to_unix_seconds() {
         assert_eq!(iso_secs("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(iso_secs("2026-11-24T15:37:00.597Z"), Some(1_795_534_620));
@@ -1208,7 +1569,7 @@ not json
         assert_eq!(back, e);
     }
 
-    /// Probe against copies of the real 02e98eed transcript (run by hand with
+    /// Probe against copies of a real goal transcript (run by hand with
     /// HIVE_GOAL_CUT = copy ending at the 15:36:58 ask, HIVE_GOAL_FULL = copy through the 15:37:00 verdict).
     #[test]
     #[ignore]

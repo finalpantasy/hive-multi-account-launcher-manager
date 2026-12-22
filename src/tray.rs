@@ -13,17 +13,19 @@ use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::antigravity;
+use crate::kimi;
 use crate::claude;
 use crate::card;
 use crate::chatmove;
@@ -43,6 +45,58 @@ use crate::win::{fill, msg_box, reg_delete, reg_get, reg_set, set_clipboard, she
 use crate::{config_path, log, log_path};
 
 pub const CLASS: &str = "HiveTray";
+/// One chat's "goal chat continued, no card" line at most once an hour (it was 38% of the log: a goal chat stops every few minutes).
+const GOAL_LOG_EVERY_SECS: u64 = 3600;
+
+fn goal_log_due(seen: &mut HashMap<String, u64>, key: &str, now: u64) -> bool {
+    if seen.get(key).is_some_and(|t| now.saturating_sub(*t) < GOAL_LOG_EVERY_SECS) {
+        return false;
+    }
+    if seen.len() > 500 {
+        seen.retain(|_, t| now.saturating_sub(*t) < GOAL_LOG_EVERY_SECS);
+    }
+    seen.insert(key.to_string(), now);
+    true
+}
+
+/// The last alert shown for a chat.
+struct Alerted {
+    kind: String,
+    message: String,
+    at: Instant,
+}
+
+impl Alerted {
+    /// Whether a new alert `age` after this one is the same news again. A chat that waits for you
+    /// can ask for the next thing seconds later, often in the same words, so only the same words
+    /// within 3 s count; a finished turn is news once per 30 s.
+    fn repeats(&self, kind: &str, message: &str, age: Duration) -> bool {
+        if self.kind != kind {
+            return false;
+        }
+        if kind == "notify" || kind == "ask" {
+            return self.message == message && age < Duration::from_secs(3);
+        }
+        age < Duration::from_secs(30)
+    }
+}
+
+fn ev_who(ev: &events::Event) -> &str {
+    if ev.account.is_empty() { "Claude" } else { &ev.account }
+}
+
+fn log_goal_dropped(ev: &events::Event) {
+    static SEEN: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let due = SEEN.lock().ok().is_some_and(|mut s| goal_log_due(s.get_or_insert_with(HashMap::new), &events::chat_key(ev), time::now()));
+    if due {
+        log(&format!("goal chat continued, no card: {} from {} (logged once an hour per chat)", ev.kind, if ev.account.is_empty() { "Claude" } else { &ev.account }));
+    }
+}
+
+/// Window class of this tray: a test tray (HIVE_IOPROF) gets its own so hooks keep finding the real one.
+fn own_class() -> &'static str {
+    if crate::ioprof::on() { "HiveTrayIoprof" } else { CLASS }
+}
 const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_SHOWMENU: u32 = WM_APP + 2;
 const WM_DRIVE: u32 = WM_APP + 3;
@@ -65,10 +119,13 @@ const TIMER_NUDGE: usize = 10;
 const TIMER_NUDGE_CLEAN: usize = 11;
 /// Close chat cards whose chat you opened yourself.
 const TIMER_CARD_SEEN: usize = 12;
-/// Add new history to the shared memory vault's digests (no AI involved).
+/// Save the shared memory vault to its local git history (once a day).
 const TIMER_MEMORY: usize = 13;
 /// Look again at goal chat events held for the goal check's verdict.
 const TIMER_GOAL: usize = 14;
+/// Leak watchdog (leak.rs): handles, commit and process counts, once a minute.
+const TIMER_LEAK: usize = 16;
+static LEAK_LIMITS: std::sync::LazyLock<crate::leak::Limits> = std::sync::LazyLock::new(crate::leak::Limits::from_env);
 static CODEX_FIND_LEFT: AtomicU32 = AtomicU32::new(0);
 const WM_POWERBROADCAST_: u32 = 0x0218;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
@@ -110,8 +167,23 @@ const ID_DASH: usize = 37;
 const ID_MEMORY: usize = 38;
 const ID_OBSIDIAN: usize = 39;
 /// "Use next" threshold choices: ID_USE_NEXT + index into USE_NEXT_CHOICES.
-const ID_USE_NEXT: usize = 40;
+const ID_USE_NEXT: usize = 60;
 const ID_MOVE_UNDO: usize = 41;
+const ID_AGY_OPEN: usize = 42;
+const ID_AGY_FOLDER: usize = 43;
+const ID_AGY_TOGGLE: usize = 44;
+const ID_AGY_ALERTS: usize = 45;
+const ID_AGY_MEMORY: usize = 46;
+const ID_KIMI_OPEN: usize = 47;
+const ID_KIMI_FOLDER: usize = 48;
+const ID_KIMI_TOGGLE: usize = 49;
+const ID_KIMI_ALERTS: usize = 50;
+const ID_KIMI_MEMORY: usize = 51;
+const ID_PRIVATE_WORKSPACE: usize = 52;
+const ID_CONTEXT: usize = 53;
+const ID_BRIDGE: usize = 54;
+const ID_BRIDGE_PAUSE: usize = 55;
+const WM_CONTEXT_DONE: u32 = WM_APP + 41;
 /// Move chats: ID_MOVE + from * 16 + to (account positions).
 const ID_MOVE: usize = 5000;
 const USE_NEXT_CHOICES: [u8; 4] = [90, 95, 97, 99];
@@ -137,6 +209,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static SKIP_WAIT: AtomicBool = AtomicBool::new(false);
 
 pub enum Start {
+    Quiet,
     Normal,
     Startup,
     AddDialog,
@@ -149,6 +222,8 @@ struct App {
     cfg: Config,
     cfg_mtime: Option<SystemTime>,
     cfg_broken: bool,
+    /// The settings as last loaded or saved, so a save writes only what changed here.
+    cfg_base: serde_json::Value,
     waiting_since: Option<Instant>,
     seen_running: HashSet<String>,
     closed_at: HashMap<String, Instant>,
@@ -178,8 +253,9 @@ struct App {
     pending_chat: Option<(String, String, String, Instant)>,
     /// Where we have read up to in the chat events file.
     events_at: u64,
+    trim_gate: events::TrimGate,
     /// Last alert per chat (or account): (kind, when), to collapse repeats.
-    alerted: HashMap<String, (String, Instant)>,
+    alerted: HashMap<String, Alerted>,
     balloon_at: std::cell::Cell<Option<Instant>>,
     /// Day (y, m, d) the daily summary last showed.
     summary_day: Option<(u16, u16, u16)>,
@@ -187,6 +263,16 @@ struct App {
     usage_now: Vec<Standing>,
     inbox_watch: card::InboxWatch,
     inbox_checked: Option<Instant>,
+    /// Antigravity chats' last known states (alerts), and the files' signature at the last look.
+    agy_watch: antigravity::Watch,
+    agy_sig: Option<u64>,
+    /// Reads in a row that could not open every Antigravity chat list.
+    agy_fails: u32,
+    agy_checked: Option<Instant>,
+    /// Kimi Code chats' last known states (alerts), and the files' signature at the last look.
+    kimi_watch: kimi::Watch,
+    kimi_sig: Option<u64>,
+    kimi_checked: Option<Instant>,
     /// The coordinator chat found last, and when (cached for 60 s).
     coordinator_seen: std::cell::RefCell<Option<(Instant, Option<(String, String, String)>)>>,
     /// What happened while you were idle, for the "While you were away" card.
@@ -212,6 +298,21 @@ fn mtime() -> Option<SystemTime> {
 
 fn exe_path() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// The copy of the app that starts with Windows, if any.
+pub fn startup_exe() -> Option<std::path::PathBuf> {
+    exe_in_command(&reg_get(RUN_KEY, RUN_VALUE)?)
+}
+
+/// The program in a startup command: quoted, or everything before the first option.
+fn exe_in_command(cmd: &str) -> Option<std::path::PathBuf> {
+    let cmd = cmd.trim();
+    let exe = match cmd.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => cmd.split(" --").next()?,
+    };
+    (!exe.trim().is_empty()).then(|| exe.trim().into())
 }
 
 pub fn startup_enabled() -> bool {
@@ -356,6 +457,7 @@ impl App {
         self.cfg_mtime = m;
         match Config::load(&config_path()) {
             Ok(c) => {
+                self.cfg_base = c.snapshot();
                 self.cfg = c;
                 self.cfg_broken = false;
                 self.settings_applied();
@@ -373,6 +475,7 @@ impl App {
     /// Settings changed: watch the right folders and use the right hotkey.
     fn settings_applied(&mut self) {
         watch::set_dirs(account_dirs(&self.cfg));
+        card::set_blink(self.cfg.blink_permission && card::animations_on());
         if self.hotkey != self.cfg.hotkey {
             unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID) };
             let old = std::mem::replace(&mut self.hotkey, self.cfg.hotkey.clone());
@@ -516,7 +619,7 @@ impl App {
             return; // no real alerts while showing sample data
         }
         let (events, end) = events::read_since(self.events_at);
-        self.events_at = end;
+        self.events_at = self.trim_gate.run(&events::path(), crate::time::now(), end).unwrap_or(end);
         if !self.cfg.alerts_finished() && !self.cfg.alerts_needs_me() && !self.cfg.codex.alerts {
             return;
         }
@@ -544,6 +647,17 @@ impl App {
         if due.is_empty() {
             return;
         }
+        let (due, folded) = events::split_burst(due);
+        if folded > 0 {
+            log(&format!("restart replay: {folded} older alerts folded into one summary card"));
+            let title = format!("{folded} more chat{} {} waiting", if folded == 1 { "" } else { "s" }, if folded == 1 { "is" } else { "are" });
+            let text = if self.cfg.waiting_list {
+                "Open Hive to see the waiting list."
+            } else {
+                "Older chats still wait for you. To list them in Hive, turn on Settings > Alerts > Waiting for you list."
+            };
+            self.alert_with(&title, text, None, card::Action::Away, false);
+        }
         for ev in due {
             log(&format!("re-showing {} from {} ({})", ev.kind, ev.account, events::chat_key(&ev)));
             self.chat_event(ev, true);
@@ -555,7 +669,9 @@ impl App {
     fn chat_event(&mut self, ev: events::Event, replay: bool) {
         let now = time::now();
         if !replay && now.saturating_sub(ev.at) > 300 {
-            return; // stale (the tray was off)
+            // The tray was off or stuck.
+            log(&format!("chat alert dropped (event is {} s old): {} from {}", now.saturating_sub(ev.at), ev.kind, ev_who(&ev)));
+            return;
         }
         if replay {
             self.goal_hold.forget(&ev);
@@ -566,7 +682,7 @@ impl App {
                     return;
                 }
                 events::Offer::Dropped => {
-                    log(&format!("goal chat continued, no card: {} from {}", ev.kind, if ev.account.is_empty() { "Claude" } else { &ev.account }));
+                    log_goal_dropped(&ev);
                     return;
                 }
                 events::Offer::Pass => {}
@@ -579,7 +695,7 @@ impl App {
     fn release_goal_held(&mut self) {
         for (ev, dropped) in self.goal_hold.due(time::now()) {
             if dropped {
-                log(&format!("goal chat continued, no card: {} from {}", ev.kind, if ev.account.is_empty() { "Claude" } else { &ev.account }));
+                log_goal_dropped(&ev);
             } else {
                 self.chat_event_now(ev, false);
             }
@@ -606,29 +722,39 @@ impl App {
             // The chat ran a turn: a mute set while it waited ends (even if no card follows).
             card::chat_ran(&ev.account, if !ev.session.is_empty() { &ev.session } else { &ev.chat });
         }
+        if matches!(ev.kind.as_str(), "stop" | "ask" | "codex") {
+            // It ran on, so its permission request was answered (even if no card follows).
+            card::close_perm(&ev.account, if !ev.session.is_empty() { &ev.session } else { &ev.chat });
+        }
         let waiting = ev.kind == "notify" || ev.kind == "ask";
         // Codex only reports finished turns. With Codex alerts on, this app replaces
         // Codex's own turn notifications, so a finished Codex turn always gets a card
         // (2026-10-15), whatever "A chat finishes" says for Claude.
         let codex_turn = ev.kind == "codex" && self.cfg.codex.alerts;
-        let wanted = if waiting { self.cfg.alerts_needs_me() } else { codex_turn || self.cfg.alerts_finished() };
+        // Antigravity's finished turns come from its own switch (Settings > Antigravity alerts).
+        let agy_turn = ev.kind == "agy" && self.cfg.antigravity.alerts;
+        let kimi_turn = ev.kind == "kimi" && self.cfg.kimi.alerts;
+        let wanted = if waiting { self.cfg.alerts_needs_me() } else { codex_turn || agy_turn || kimi_turn || self.cfg.alerts_finished() };
         if !wanted {
             return;
         }
         // Claude's "waiting for your input" nudge a minute after a turn ended is not news.
         let idle_nudge = ev.kind == "notify" && ev.message.to_ascii_lowercase().contains("waiting for your input");
         if idle_nudge && self.finished_at.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            log(&format!("chat alert dropped (idle nudge after a finished turn): {}", ev_who(&ev)));
             return;
         }
         // Nor when the chat's card is still up: it already says what the chat wants.
         let card_chat = if !ev.session.is_empty() { ev.session.clone() } else { ev.chat.clone() };
         if idle_nudge && card::chat_kind(&ev.account, &card_chat).is_some() {
+            log(&format!("chat alert dropped (idle nudge, its card is up): {}", ev_who(&ev)));
             return;
         }
         // One card per chat: a chat that already has one gets it updated in place.
         let carded = card::chat_kind(&ev.account, &card_chat);
-        // One alert of a kind per chat per 30 s (its card, if up, still takes the newest words).
-        if carded.is_none() && self.alerted.get(&key).is_some_and(|(kind, at)| *kind == ev.kind && at.elapsed() < Duration::from_secs(30)) {
+        // The same alert twice (its card, if up, still takes the newest words).
+        if carded.is_none() && self.alerted.get(&key).is_some_and(|a| a.repeats(&ev.kind, &ev.message, a.at.elapsed())) {
+            log(&format!("chat alert dropped (repeat of the last one): {} from {}", ev.kind, ev_who(&ev)));
             return;
         }
         if !replay {
@@ -640,6 +766,7 @@ impl App {
         // which chat is open), so it still shows: quietly while you are at the keyboard.
         let in_front = !ev.account.is_empty() && ev.account != "Codex" && account_in_front(&self.cfg, &ev.account);
         if in_front && !waiting {
+            log(&format!("chat alert dropped (its window is in front): {} from {}", ev.kind, ev_who(&ev)));
             return;
         }
         // An update to a chat's card sounds only when what happened changed (finished became needs-you).
@@ -654,29 +781,41 @@ impl App {
             }
             card::Verdict::Show { chime } => chime,
         };
-        self.alerted.insert(key, (ev.kind.clone(), Instant::now()));
+        self.alerted.insert(key, Alerted { kind: ev.kind.clone(), message: ev.message.clone(), at: Instant::now() });
         let who = if ev.account.is_empty() { "Claude".to_string() } else { ev.account.clone() };
+        // Antigravity's and Kimi Code's cards say the chat's title and nothing else.
+        let agy = ev.account == "Antigravity" || ev.account == "Kimi Code";
         let title = events::chat_title(&self.cfg, &ev.account, &ev.session)
+            .filter(|_| !agy)
+            .or_else(|| Some(ev.message.clone()).filter(|m| agy && !m.is_empty()))
             .or_else(|| std::path::Path::new(&ev.cwd).file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "a chat".into());
         // The chat's name on the first line, then what it said as plain text.
         let short = events::cut_at_word(&title, 48);
-        let said = events::card_text(&ev.message, 170);
+        // Antigravity's card says the chat's title and nothing else.
+        let said = if agy { String::new() } else { events::card_text(&ev.message, 170) };
         let line2 = |none: &str| if said.is_empty() { none.to_string() } else { said.clone() };
+        let tool = if agy { None } else { events::permission_tool(&ev.kind, &ev.message) };
         let (head, body) = match ev.kind.as_str() {
+            "notify" if agy => (format!("{who} needs you"), String::new()),
+            "notify" if tool.is_some() => (format!("{who} needs your permission"), format!("Needs your permission to use {}.", tool.clone().unwrap_or_default())),
             "notify" => (format!("{who} needs you"), line2("Waiting for you.")),
             "ask" => (format!("{who} has a question"), line2("Asked you something.")),
             "codex" => (format!("{who} finished"), line2("Done.")),
+            "agy" | "kimi" => (format!("{who} finished"), String::new()),
             _ => (format!("{who} finished"), "Done.".to_string()),
         };
-        let body = format!("{short}\n{body}");
-        log(&format!("chat alert: {head} ({short})"));
+        let body = if agy { short.to_string() } else { format!("{short}\n{body}") };
+        // How long after the hook started: tells a slow tray from a slow hook ("slow event hook" lines).
+        let late = if replay { String::new() } else { format!(", {} s after the event", time::now().saturating_sub(ev.at)) };
+        log(&format!("chat alert: {head} ({short}){late}"));
         let badge = self.badge_for(&ev.account);
         let action = match self.continue_choice(&ev, &card_chat) {
             Some((target, cli)) => card::Action::ContinueIn(ev.account.clone(), ev.session.clone(), title, target, cli),
             None => card::Action::Chat(ev.account.clone(), ev.session.clone(), title),
         };
-        self.alert_in(&head, &body, badge, action, chime, Some((card_chat, ev.kind.clone())));
+        let perm = tool.map(|_| self.cfg.blink_permission && card::animations_on());
+        self.alert_full(&head, &body, badge, action, chime, Some((card_chat, ev.kind.clone())), perm);
     }
 
     /// The account this chat's alert card offers to continue in: set when its own account is at
@@ -698,6 +837,15 @@ impl App {
     /// Every couple of seconds: new inbox posts (at most every 30 s, and a size and time check
     /// when nothing changed), and the "While you were away" card.
     fn poll_inbox_and_away(&mut self) {
+        {
+            let _g = crate::ioprof::section(" agy poll");
+            self.poll_antigravity();
+        }
+        {
+            let _g = crate::ioprof::section(" kimi poll");
+            self.poll_kimi();
+        }
+        let _g = crate::ioprof::section(" inbox+away");
         let idle = crate::win::idle_secs();
         if self.inbox_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             self.inbox_checked = Some(Instant::now());
@@ -710,6 +858,79 @@ impl App {
         if let Some((f, w, i)) = self.away.tick(idle) {
             log(&format!("away summary: {f} finished, {w} waiting, {i} inbox posts"));
             self.alert_with("While you were away", &card::away_text(f, w, i), None, card::Action::Away, false);
+        }
+    }
+
+    /// Antigravity chats finishing or waiting for approval: look at its summaries only when their
+    /// files changed (a size and time check at most every 4 s), then turn what is new into cards.
+    fn poll_antigravity(&mut self) {
+        if !self.cfg.antigravity.enabled || !self.cfg.antigravity.alerts || crate::demo::on() {
+            return;
+        }
+        if self.agy_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.agy_checked = Some(Instant::now());
+        let sig = antigravity::signature();
+        if self.agy_sig == Some(sig) && !self.agy_watch.settling {
+            return;
+        }
+        let _g = crate::ioprof::section(" agy all_chats(sig changed)");
+        let chats = match antigravity::all_chats_or_retry() {
+            Some(c) => {
+                self.agy_fails = 0;
+                c
+            }
+            None => {
+                self.agy_fails = self.agy_fails.saturating_add(1);
+                if self.agy_fails < 6 {
+                    self.agy_sig = None; // a chat that waits writes nothing more: look again at the next check
+                    return;
+                }
+                // Not a busy moment but a file that stays unreadable: the other folders keep their alerts, and
+                // all are looked at once a minute until it can be read again.
+                self.agy_checked = Some(Instant::now() + Duration::from_secs(50));
+                if self.agy_fails == 6 {
+                    crate::log("antigravity: one chat list stays unreadable; using the others");
+                }
+                antigravity::all_chats(&self.cfg)
+            }
+        };
+        self.agy_sig = (self.agy_fails == 0).then_some(sig);
+        for a in self.agy_watch.update(time::now_ms(), &chats) {
+            let kind = match a.kind {
+                antigravity::AlertKind::Finished => "agy",
+                antigravity::AlertKind::Waiting => "notify",
+            };
+            let ev = events::Event { kind: kind.into(), account: "Antigravity".into(), session: a.id, cwd: a.folder, message: a.title, at: time::now(), ..Default::default() };
+            self.chat_event_now(ev, false);
+        }
+    }
+
+    /// Kimi Code chats finishing or asking a question: look at the ends of its wire files only when their
+    /// sizes or times changed (at most every 4 seconds), or while a finished turn is settling.
+    fn poll_kimi(&mut self) {
+        if !self.cfg.kimi.enabled || !self.cfg.kimi.alerts || crate::demo::on() {
+            return;
+        }
+        if self.kimi_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+            return;
+        }
+        self.kimi_checked = Some(Instant::now());
+        let sig = kimi::signature();
+        if self.kimi_sig == Some(sig) && !self.kimi_watch.settling {
+            return;
+        }
+        self.kimi_sig = Some(sig);
+        let _g = crate::ioprof::section(" kimi all_chats(sig changed)");
+        let chats = kimi::all_chats(&self.cfg, 1, false);
+        for a in self.kimi_watch.update(time::now_ms(), &chats) {
+            let kind = match a.kind {
+                kimi::AlertKind::Finished => "kimi",
+                kimi::AlertKind::Waiting => "notify",
+            };
+            let ev = events::Event { kind: kind.into(), account: "Kimi Code".into(), session: a.id, cwd: a.folder, message: a.title, at: time::now(), ..Default::default() };
+            self.chat_event_now(ev, false);
         }
     }
 
@@ -761,6 +982,7 @@ impl App {
                 }
             }
             let _done = Done;
+            let _io = crate::ioprof::section("thread scan_alarms(2m)");
             let scan = scan_alarms(&cfg);
             if let Ok(mut s) = ALARM_SCAN.lock() {
                 *s = Some(scan);
@@ -773,7 +995,15 @@ impl App {
     fn raise_alarms(&mut self, scan: AlarmScan) {
         let now = time::now();
         let mut changed = false;
-        for (key, level) in self.alarms.context_due(&scan.ctx, now) {
+        // Handoff reminders off (the default): no context cards. Turned back on: the first full read only
+        // notes where every chat is, so it does not release a burst for lines crossed meanwhile.
+        let ctx_due = if self.cfg.handoff_reminders && !scan.settle {
+            self.alarms.context_due(&scan.ctx, now)
+        } else {
+            changed |= self.alarms.settle_ctx(&scan.ctx);
+            Vec::new()
+        };
+        for (key, level) in ctx_due {
             let (account, title) = scan.info.get(&key).cloned().unwrap_or_default();
             // The alarm is keyed by Claude Code's session id; the Code tab id (when the chat has
             // one) is what Open chat, snooze and mute use.
@@ -845,13 +1075,13 @@ impl App {
 
     /// A chat card has done its job once you open that chat yourself after it showed.
     fn close_seen_cards(&mut self) {
+        // What is older than 10 minutes is no longer needed (also when closing cards on open is off).
+        let ten = Duration::from_secs(600);
+        self.alerted.retain(|_, a| a.at.elapsed() < ten);
+        self.finished_at.retain(|_, at| at.elapsed() < ten);
         if !self.cfg.close_card_on_open {
             return;
         }
-        // Only now and then, and cheaply: what is older than 10 minutes is no longer needed.
-        let ten = Duration::from_secs(600);
-        self.alerted.retain(|_, (_, at)| at.elapsed() < ten);
-        self.finished_at.retain(|_, at| at.elapsed() < ten);
         // A muted chat speaks again once you open it.
         for (account, chat, at) in card::muted_chats() {
             if let Some(acc) = self.cfg.find(&account) {
@@ -886,10 +1116,14 @@ impl App {
             self.balloon("Change not saved", msg);
             return Err(msg.into());
         }
-        let r = self.cfg.save(&config_path());
-        self.cfg_mtime = mtime();
-        if let Err(e) = &r {
-            log(&format!("could not save settings: {e}"));
+        let r = self.cfg.save_over(&config_path(), &self.cfg_base);
+        match &r {
+            Ok(()) => {
+                self.cfg_mtime = mtime();
+                self.cfg_base = self.cfg.snapshot();
+            }
+            // The file's time is left alone, so a hand edit we have not read yet is still read.
+            Err(e) => log(&format!("could not save settings: {e}")),
         }
         self.settings_applied();
         r
@@ -945,6 +1179,9 @@ impl App {
     }
 
     fn balloon_sound(&self, title: &str, text: &str, chime: bool) {
+        if crate::ioprof::on() {
+            return; // a test tray shows nothing
+        }
         self.balloon_at.set(Some(Instant::now()));
         let mut n = self.nid();
         n.uFlags = NIF_INFO;
@@ -973,6 +1210,16 @@ impl App {
 
     /// `alert_with` for a chat: `chat` is (chat id, what happened), and the chat keeps one card.
     fn alert_in(&mut self, title: &str, text: &str, badge: Option<(String, u32)>, action: card::Action, chime: bool, chat: Option<(String, String)>) {
+        self.alert_full(title, text, badge, action, chime, chat, None);
+    }
+
+    /// `alert_in` for a permission request when `perm` is Some(blink): that card stays up until dealt with.
+    #[allow(clippy::too_many_arguments)]
+    fn alert_full(&mut self, title: &str, text: &str, badge: Option<(String, u32)>, action: card::Action, chime: bool, chat: Option<(String, String)>, perm: Option<bool>) {
+        if crate::ioprof::on() {
+            log(&format!("ioprof: card suppressed: {title}"));
+            return;
+        }
         let stay = match (self.cfg.alert_style.as_str(), self.cfg.alert_card.as_str()) {
             ("windows", _) | (_, "windows") => None,
             (_, "30") => Some(30),
@@ -998,8 +1245,10 @@ impl App {
             "windows" => crate::sound::windows_default(),
             _ => {}
         }
+        // The settings are held right now, so the card can't read its place from them itself.
+        card::set_position(&self.cfg.card_monitor, self.cfg.card_monitor_index, &self.cfg.card_corner);
         match chat {
-            Some((id, kind)) => card::show_chat(&id, &kind, title, text, badge, action, stay),
+            Some((id, kind)) => card::show_chat_perm(&id, &kind, title, text, badge, action, stay, perm),
             None => card::show(title, text, badge, action, stay),
         }
     }
@@ -1011,6 +1260,12 @@ impl App {
         }
         if account == "Codex" {
             return Some(("Cx".into(), 0x10A37F));
+        }
+        if account == "Antigravity" {
+            return Some(("Ag".into(), 0x4285F4));
+        }
+        if account == "Kimi Code" {
+            return Some(("Km".into(), 0x1783FF));
         }
         let colors = ui::avatar_palette(self.cfg.tag_names().into_iter());
         let rgb = colors.iter().find(|(n, _)| n == account).map(|(_, c)| *c)?;
@@ -1201,6 +1456,12 @@ impl App {
             add(s, MF_STRING | checked(startup_enabled()), ID_START_WIN, "Start with Windows");
             add(s, MF_STRING | checked(self.cfg.wait_for_drive.enabled), ID_WAIT_DRIVE, "Wait for Google Drive at startup");
             add(s, MF_STRING | checked(self.cfg.codex.enabled), ID_CODEX_TOGGLE, "Show Codex usage");
+            add(s, MF_STRING | checked(self.cfg.antigravity.enabled), ID_AGY_TOGGLE, "Show Antigravity usage");
+            add(s, MF_STRING | checked(self.cfg.antigravity.alerts) | grayed(!self.cfg.antigravity.enabled), ID_AGY_ALERTS, "Antigravity alerts (chat finished or waiting)");
+            add(s, MF_STRING | checked(self.cfg.antigravity.memory) | grayed(!self.cfg.antigravity.enabled), ID_AGY_MEMORY, "Share Hive memory with Antigravity");
+            add(s, MF_STRING | checked(self.cfg.kimi.enabled), ID_KIMI_TOGGLE, "Show Kimi Code usage");
+            add(s, MF_STRING | checked(self.cfg.kimi.alerts) | grayed(!self.cfg.kimi.enabled), ID_KIMI_ALERTS, "Kimi Code alerts (chat finished or asking)");
+            add(s, MF_STRING | checked(self.cfg.kimi.memory) | grayed(!self.cfg.kimi.enabled), ID_KIMI_MEMORY, "Share Hive memory with Kimi Code");
             let summary = if self.cfg.daily_summary.trim().is_empty() { "Daily usage summary".to_string() } else { format!("Daily usage summary at {}", self.cfg.daily_summary) };
             add(s, MF_STRING | checked(!self.cfg.daily_summary.trim().is_empty()), ID_SUMMARY, &summary);
             let next = CreatePopupMenu();
@@ -1237,11 +1498,19 @@ impl App {
             let m = CreatePopupMenu();
             add(m, MF_STRING, ID_SHOW, &format!("Show {}", crate::APP_NAME));
             add(m, MF_STRING, ID_DASH, "Usage dashboard");
+            add(m, MF_STRING, ID_BRIDGE, "Chat bridge status");
+            add(m, MF_STRING, ID_BRIDGE_PAUSE, if crate::bridge::paused() { "Resume chat bridge" } else { "Pause chat bridge" });
+            add(m, MF_STRING, ID_CONTEXT, "Context and checks");
             add(m, MF_STRING, ID_MEMORY, "Memory");
             add(m, MF_STRING, ID_OBSIDIAN, "Open memory in Obsidian");
+            if let Some(root) = crate::private_workspace::configured() {
+                if let Some(label) = root.file_name().and_then(|name| name.to_str()) {
+                    add(m, MF_STRING, ID_PRIVATE_WORKSPACE, &format!("Open {label}"));
+                }
+            }
             SetMenuDefaultItem(m, ID_SHOW as u32, 0);
             if self.waiting_since.is_some() {
-                add(m, MF_STRING | MF_GRAYED, 0, &format!("Waiting for {} ...", cfg.wait_for_drive.path));
+                add(m, MF_STRING | MF_GRAYED, 0, &format!("Waiting for {} ...", cfg.wait_for_drive.resolved_path()));
                 add(m, MF_STRING, ID_SKIP_WAIT, "Open now without waiting");
             }
             add(m, MF_SEPARATOR, 0, "");
@@ -1306,6 +1575,21 @@ fn balloon(title: &str, text: &str) {
     with(|a| a.balloon(title, text));
 }
 
+/// The leak watchdog's warning: a Windows toast (a tray balloon), regardless of the alert-card
+/// setting, because the PC may be about to freeze. False when the tray icon does not exist yet.
+pub fn leak_toast(title: &str, text: &str) -> bool {
+    with(|a| {
+        let mut n = a.nid();
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_WARNING;
+        fill(&mut n.szInfoTitle, title);
+        fill(&mut n.szInfo, text);
+        a.balloon_at.set(Some(Instant::now()));
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) != 0 }
+    })
+    .unwrap_or(false)
+}
+
 /// A copy of one account, for the edit form.
 pub fn account(name: &str) -> Option<Account> {
     with(|a| a.cfg.find(name).cloned()).flatten()
@@ -1356,7 +1640,7 @@ const NEARLY_OUT: u8 = 95;
 /// For a chat on `from`: the account its alert card offers to continue in, or None. Only when
 /// `from` is at 95% or more (5-hour or week); the pick is what "Use next" would pick, leaving
 /// out the chat's own account. Any account can be offered for any chat (2026-11-23): the
-/// button is a click he makes himself and nothing moves automatically.
+/// button is a click the user makes and nothing moves automatically.
 fn continue_target(from: &str, all: &[Standing], below: u8) -> Option<String> {
     if below == 0 {
         return None; // "Use next" is off
@@ -1467,6 +1751,106 @@ fn codex_row(name: &str, cx: &codex::Codex) -> ui::Row {
         best: false,
         trend: Vec::new(),
     }
+}
+
+/// The Antigravity row: open or closed, and how many chats wait for you. Its usage limits live on
+/// Google's servers, so there are no bars (Hive stays offline).
+fn antigravity_row(cfg: &Config, running: bool) -> ui::Row {
+    let chats: Vec<antigravity::Chat> = antigravity::all_chats(cfg).into_iter().filter(|c| !c.sub).collect();
+    let waiting = chats.iter().filter(|c| c.waiting).count();
+    let busy = chats.iter().filter(|c| c.busy() && !c.waiting).count();
+    let mut status = if running { "Open".to_string() } else { "Closed".to_string() };
+    if waiting > 0 {
+        status.push_str(&format!("  \u{00B7}  {waiting} waiting for you"));
+    } else if busy > 0 && running {
+        status.push_str(&format!("  \u{00B7}  {busy} working"));
+    } else if !chats.is_empty() {
+        status.push_str(&format!("  \u{00B7}  {} chats", chats.len()));
+    }
+    ui::Row {
+        kind: ui::Kind::Antigravity,
+        name: "Antigravity".into(),
+        status,
+        running,
+        signed_out: false,
+        chrome: false,
+        bars: Vec::new(),
+        note: (waiting > 0).then(|| (format!("{waiting} chat{} waiting for approval", if waiting == 1 { "" } else { "s" }), ui::Tone::Warn)),
+        best: false,
+        trend: Vec::new(),
+    }
+}
+
+/// The Kimi Code row: open or closed, and how many chats ask you something. Its plan limits live on
+/// Moonshot's servers, so there are no bars (Hive stays offline).
+fn kimi_row(cfg: &Config, running: bool) -> ui::Row {
+    let chats = kimi::all_chats(cfg, 1, false);
+    let waiting = chats.iter().filter(|c| c.waiting).count();
+    let busy = chats.iter().filter(|c| c.busy && !c.waiting).count();
+    let mut status = if running { "Open".to_string() } else { "Closed".to_string() };
+    if waiting > 0 {
+        status.push_str(&format!("  \u{00B7}  {waiting} waiting for you"));
+    } else if busy > 0 && running {
+        status.push_str(&format!("  \u{00B7}  {busy} working"));
+    }
+    ui::Row {
+        kind: ui::Kind::Kimi,
+        name: "Kimi Code".into(),
+        status,
+        running,
+        signed_out: false,
+        chrome: false,
+        bars: Vec::new(),
+        note: (waiting > 0).then(|| (format!("{waiting} chat{} asking you a question", if waiting == 1 { "" } else { "s" }), ui::Tone::Warn)),
+        best: false,
+        trend: Vec::new(),
+    }
+}
+
+/// Open (or bring forward) Kimi Code.
+pub fn open_kimi() {
+    if !kimi::open() {
+        balloon("Couldn't open Kimi Code", "Its app was not found for this user.");
+    }
+}
+
+/// The Kimi Code row's "..." menu.
+pub fn kimi_menu(owner: HWND, x: i32, y: i32) {
+    let cfg = with(|a| a.cfg.clone());
+    let menu = unsafe {
+        let m = CreatePopupMenu();
+        add(m, MF_STRING | MF_DEFAULT, ID_KIMI_OPEN, "Open Kimi Code");
+        add(m, MF_STRING, ID_KIMI_FOLDER, "Open Kimi Code data folder");
+        add(m, MF_SEPARATOR, 0, "");
+        add(m, MF_STRING | checked(cfg.as_ref().is_some_and(|c| c.kimi.alerts)), ID_KIMI_ALERTS, "Alert when a chat finishes or asks");
+        add(m, MF_STRING | checked(cfg.as_ref().is_some_and(|c| c.kimi.memory)), ID_KIMI_MEMORY, "Share Hive memory with Kimi Code");
+        add(m, MF_STRING, ID_KIMI_TOGGLE, "Hide Kimi Code");
+        m
+    };
+    popup(owner, menu, x, y);
+}
+
+/// Open (or bring forward) Antigravity.
+pub fn open_antigravity() {
+    if !antigravity::open() {
+        balloon("Couldn't open Antigravity", "Its app was not found for this user.");
+    }
+}
+
+/// The Antigravity row's "..." menu.
+pub fn antigravity_menu(owner: HWND, x: i32, y: i32) {
+    let cfg = with(|a| a.cfg.clone());
+    let menu = unsafe {
+        let m = CreatePopupMenu();
+        add(m, MF_STRING | MF_DEFAULT, ID_AGY_OPEN, "Open Antigravity");
+        add(m, MF_STRING, ID_AGY_FOLDER, "Open Antigravity data folder");
+        add(m, MF_SEPARATOR, 0, "");
+        add(m, MF_STRING | checked(cfg.as_ref().is_some_and(|c| c.antigravity.alerts)), ID_AGY_ALERTS, "Alert when a chat finishes or waits");
+        add(m, MF_STRING | checked(cfg.as_ref().is_some_and(|c| c.antigravity.memory)), ID_AGY_MEMORY, "Share Hive memory with Antigravity");
+        add(m, MF_STRING, ID_AGY_TOGGLE, "Hide Antigravity");
+        m
+    };
+    popup(owner, menu, x, y);
 }
 
 /// Everything the flyout shows. Reads each profile's log and usage file, so it
@@ -1592,11 +1976,17 @@ fn real_snapshot() -> ui::Snapshot {
                 rows.push(row);
             }
         }
+        if cfg.antigravity.enabled && antigravity::installed() {
+            rows.push(antigravity_row(cfg, antigravity::running(&plist)));
+        }
+        if cfg.kimi.enabled && kimi::installed() {
+            rows.push(kimi_row(cfg, kimi::running(&plist)));
+        }
         let w = &cfg.wait_for_drive;
         ui::Snapshot {
             rows,
-            waiting: app.waiting_since.map(|_| w.path.clone()),
-            drive: (w.enabled && !w.path.trim().is_empty()).then(|| Path::new(&w.path).is_dir()),
+            waiting: app.waiting_since.map(|_| w.resolved_path()),
+            drive: w.enabled.then(|| Path::new(&w.resolved_path()).is_dir()),
             best,
             pinned: cfg.pinned,
             pinned_at: cfg.pinned_at,
@@ -1623,7 +2013,7 @@ pub fn opts_of(cfg: &Config, hotkey_errors: &HashMap<String, String>) -> ui::Opt
             .collect(),
         start_with_windows: startup_enabled(),
         wait_drive: w.enabled,
-        drive_path: w.path.clone(),
+        drive_path: w.resolved_path(),
         tags: cfg.show_tags,
         taskbar: cfg.separate_taskbar,
         layout_auto: cfg.restore_on_open,
@@ -1638,6 +2028,9 @@ pub fn opts_of(cfg: &Config, hotkey_errors: &HashMap<String, String>) -> ui::Opt
         usage_nudge: cfg.usage_nudge.clone(),
         notify: cfg.alerts_finished(),
         notify_waiting: cfg.alerts_needs_me(),
+        handoff_reminders: cfg.handoff_reminders,
+        blink_permission: cfg.blink_permission,
+        waiting_list: cfg.waiting_list,
         questions: cfg.alert_questions,
         codex_alerts: codex::alerts_on(cfg),
         card_seen: cfg.close_card_on_open,
@@ -1668,6 +2061,16 @@ pub fn settings_tab() -> u8 {
 /// (usage alert %, use-next %) for the Settings screen's number boxes; 0 = off.
 pub fn number_settings() -> (u8, u8) {
     with(|a| (a.cfg.alert_percent, a.cfg.use_next_below)).unwrap_or((90, 95))
+}
+
+/// Handoff reminders on (Settings > Alerts); off while the app is not reachable.
+/// The flyout shows its "Waiting for you" list (Settings > Alerts); off while unreachable.
+pub fn waiting_list() -> bool {
+    with(|a| a.cfg.waiting_list).unwrap_or(false)
+}
+
+pub fn handoff_reminders() -> bool {
+    with(|a| a.cfg.handoff_reminders).unwrap_or(false)
 }
 
 /// The buttons at the bottom of the Settings screen.
@@ -1737,6 +2140,15 @@ pub fn card_action(a: card::Action) {
 
 fn open_from_alert(account: &str, id: &str, title: &str) {
     card::unmute_chat(account, id);
+    if account == "Antigravity" {
+        // Antigravity has no link to a chat that Hive can rely on: bring the app forward.
+        open_antigravity();
+        return;
+    }
+    if account == "Kimi Code" {
+        open_kimi();
+        return;
+    }
     if account == "Codex" || with(|a| a.cfg.find_codex(account).is_some()).unwrap_or(false) {
         // The chat itself: Codex's own thread link switches the window to it.
         if codex::is_thread_id(id) {
@@ -1891,6 +2303,28 @@ fn codex_opened(cfg: &Config, name: &str, was_running: bool) {
     unsafe { SetTimer(main_hwnd(), TIMER_CODEX_FIND, 4000, None) };
 }
 
+/// A Codex window Hive doesn't know showed (opened from the Start menu, or restarted by an update): look
+/// for it, so it gets its tag and taskbar button too.
+pub fn codex_window_seen(pid: u32) {
+    // Once per process: one that belongs to no listed sign-in must not start a scan with every popup.
+    static ASKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    if ASKED.lock().is_ok_and(|a| a.contains(&pid)) {
+        return;
+    }
+    // Busy right now: the window's next event asks again.
+    let Some(extra) = with(|a| !a.cfg.codex.accounts.is_empty()) else { return };
+    if let Ok(mut asked) = ASKED.lock() {
+        if asked.len() == 32 {
+            asked.remove(0);
+        }
+        asked.push(pid);
+    }
+    if extra && CODEX_FIND_LEFT.load(Ordering::SeqCst) == 0 {
+        CODEX_FIND_LEFT.store(5, Ordering::SeqCst);
+        unsafe { SetTimer(main_hwnd(), TIMER_CODEX_FIND, 4000, None) };
+    }
+}
+
 /// Which Codex row the "..." menu was opened for.
 static CODEX_MENU_FOR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -1976,8 +2410,10 @@ static ALARM_BUSY: AtomicBool = AtomicBool::new(false);
 /// (the same whether or not the chat list was readable), a worker alarm by its Code tab id;
 /// `local` maps a session id to its Code tab id.
 #[derive(Default)]
-struct AlarmScan {
-    ctx: Vec<card::CtxChat>,
+pub struct AlarmScan {
+    pub ctx: Vec<card::CtxChat>,
+    /// Note where every chat is without a card (the first full read after reminders were off).
+    settle: bool,
     workers: Vec<card::Worker>,
     posts: Vec<card::PostSeen>,
     info: HashMap<String, (String, String)>,
@@ -1987,29 +2423,71 @@ struct AlarmScan {
 /// Read what the context alarm and the worker watchdog need (worker thread, low priority):
 /// the token index (from the files the dashboard keeps, then its own copy), every account's
 /// chat list, the chat events and the inbox. Nothing here writes to Claude's files.
-fn scan_alarms(cfg: &Config) -> AlarmScan {
-    let _bg = crate::stats::low_priority();
-    let now = time::now();
+pub fn bench_scan_alarms(cfg: &Config) -> usize {
+    let s = scan_alarms(cfg);
+    s.workers.len() + s.ctx.len()
+}
+
+/// Every chat's context size from the token index, for the context alarm. Reads what is new in every
+/// transcript, so it runs only while handoff reminders are on; off, it reads nothing (card 192).
+fn alarm_tops(cfg: &Config, now: u64) -> (HashMap<String, crate::stats::TopChat>, bool) {
+    /// A scan ran with reminders off, so nobody noted where the chats are.
+    static SKIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !cfg.handoff_reminders {
+        SKIPPED.store(true, Ordering::SeqCst);
+        if let Ok(mut i) = ALARM_INDEX.lock() {
+            *i = None;
+        }
+        return (HashMap::new(), true);
+    }
     let own = crate::data_file("hive-ctx-index.json");
     let mut idx = ALARM_INDEX.lock().ok().and_then(|mut i| i.take()).unwrap_or_else(|| {
         let top = crate::data_file("hive-top-chats.json");
         crate::stats::ChatIndex::load(if own.exists() { &own } else { &top })
     });
-    idx.update(&claude::projects_dir(), now, Duration::from_secs(8));
+    let (_, left) = idx.update(&claude::projects_dir(), now, Duration::from_secs(8));
+    // The index file is about 15 MB: write it every 10 minutes at most (it only saves re-reading
+    // transcripts after a restart), not on every scan while a chat is growing.
+    static SAVE_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SAVED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     if idx.take_dirty() {
-        idx.save(&own);
+        SAVE_OWED.store(true, Ordering::SeqCst);
+    }
+    if SAVE_OWED.load(Ordering::SeqCst) {
+        let due = SAVED_AT.lock().ok().is_none_or(|t| t.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)));
+        if due {
+            idx.save(&own);
+            SAVE_OWED.store(false, Ordering::SeqCst);
+            if let Ok(mut t) = SAVED_AT.lock() {
+                *t = Some(Instant::now());
+            }
+        }
     }
     let tops: HashMap<String, crate::stats::TopChat> = idx.top(now, usize::MAX).into_iter().map(|c| (c.session.clone(), c)).collect();
     if let Ok(mut i) = ALARM_INDEX.lock() {
         *i = Some(idx);
     }
+    // Settle until one pass has read everything (a pass stops after 8 s).
+    let settle = SKIPPED.load(Ordering::SeqCst);
+    if left == 0 {
+        SKIPPED.store(false, Ordering::SeqCst);
+    }
+    (tops, settle)
+}
+
+pub fn scan_alarms(cfg: &Config) -> AlarmScan {
+    let _bg = crate::stats::low_priority();
+    let now = time::now();
+    let (tops, settle) = alarm_tops(cfg, now);
     let mut turn_at: HashMap<String, u64> = HashMap::new();
     for ev in events::read_recent() {
         let e = turn_at.entry(ev.session).or_insert(0);
         *e = (*e).max(ev.at);
     }
-    let mut out = AlarmScan { posts: card::read_posts(&inbox::dir()), ..AlarmScan::default() };
-    let mut cache = claude::ChatCache::load(&crate::data_file("hive-chats.json"));
+    let mut out = AlarmScan { settle, posts: card::read_posts(&inbox::dir()), ..AlarmScan::default() };
+    // The chat list the search keeps in memory (re-reading the 2 MB file and every chat file that changed
+    // since it was written, on every scan, was most of this scan's cost).
+    let mut cache = CHAT_CACHE.lock().ok().and_then(|mut c| c.take()).unwrap_or_else(|| claude::ChatCache::load(&crate::data_file("hive-chats.json")));
     let mut seen: HashSet<String> = HashSet::new();
     let mut all_listed = true;
     for a in &cfg.accounts {
@@ -2017,9 +2495,13 @@ fn scan_alarms(cfg: &Config) -> AlarmScan {
         all_listed &= !chats.is_empty();
         for c in chats {
             let top = tops.get(&c.cli);
-            let last_turn = c.last.max(top.map_or(0, |t| t.last)).max(turn_at.get(&c.id).copied().unwrap_or(0));
+            let mut last_turn = c.last.max(top.map_or(0, |t| t.last)).max(turn_at.get(&c.id).copied().unwrap_or(0));
             if !c.archived {
                 if let Some(card) = card::card_id(&c.title) {
+                    // About to count as quiet: a long turn still writes its transcript, so look at that one file.
+                    if top.is_none() && card::looks_quiet(last_turn, now) {
+                        last_turn = last_turn.max(card::transcript_modified(&claude::projects_dir(), &c.cli).unwrap_or(0));
+                    }
                     let started = card::transcript_created(&claude::projects_dir(), &c.cli).unwrap_or(0);
                     out.workers.push(card::Worker { key: c.id.clone(), card, last_turn, started });
                     out.info.insert(c.id.clone(), (a.name.clone(), c.title.clone()));
@@ -2032,6 +2514,11 @@ fn scan_alarms(cfg: &Config) -> AlarmScan {
                     out.local.insert(c.cli.clone(), c.id.clone());
                 }
             }
+        }
+    }
+    if let Ok(mut c) = CHAT_CACHE.lock() {
+        if c.is_none() {
+            *c = Some(cache);
         }
     }
     // Chats outside Claude Desktop (a terminal): the same context alarm, no chat to open. Only
@@ -2082,20 +2569,50 @@ pub fn read_chats(hwnd: usize, msg: u32) {
     }
     let background = hwnd == 0;
     std::thread::spawn(move || {
+        // A panic in the read must not leave READING set (every later search would wait for nothing).
+        struct ReadDone;
+        impl Drop for ReadDone {
+            fn drop(&mut self) {
+                READING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _read_done = ReadDone;
+        let _io = crate::ioprof::section("thread read_chats");
         if background {
-            // Warming up: low disk and CPU priority, so it never slows anything you're doing.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            // Warming up: below-normal CPU priority. Not background I/O mode: that starved this read for 5-24 s behind the start-up disk work (card 175).
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
         let started = Instant::now();
         let cache_file = crate::data_file("hive-chats.json");
         let mut cache = CHAT_CACHE.lock().ok().and_then(|mut c| c.take()).unwrap_or_else(|| claude::ChatCache::load(&cache_file));
+        // A search opened right after the tray starts has nothing to show until the files are
+        // walked: show the saved index at once, with no disk read, and refresh below.
+        if CHATS.lock().map(|c| c.is_none()).unwrap_or(false) {
+            let names: Vec<String> = cfg.accounts.iter().map(|a| a.name.clone()).collect();
+            let snap: Vec<ui::ChatItem> = cache
+                .snapshot(&names)
+                .into_iter()
+                .map(|(account, c)| ui::ChatItem { account, id: c.id, title: c.title, last: c.last, archived: c.archived, cli: c.cli })
+                .collect();
+            if !snap.is_empty() {
+                if let Ok(mut c) = CHATS.lock() {
+                    if c.is_none() {
+                        *c = Some(snap);
+                    }
+                }
+                let (hwnd, msg) = READ_FOR.lock().map(|t| *t).unwrap_or((0, 0));
+                if hwnd != 0 {
+                    unsafe { PostMessageW(hwnd as HWND, msg, 0, 0) };
+                }
+            }
+        }
         let mut all: Vec<ui::ChatItem> = Vec::new();
         let mut slow = background;
         // A search opened while warming up: finish at normal speed, from the next file on
         // (a busy disk can hold a background read of one account for minutes).
         let mut hurry = || {
             if slow && URGENT.load(std::sync::atomic::Ordering::SeqCst) {
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
                 slow = false;
             }
         };
@@ -2110,7 +2627,7 @@ pub fn read_chats(hwnd: usize, msg: u32) {
             }));
         }
         if slow {
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
         }
         URGENT.store(false, std::sync::atomic::Ordering::SeqCst);
         all.sort_by(|a, b| b.last.cmp(&a.last));
@@ -2170,6 +2687,14 @@ pub fn tidy_archive(account: &str, chats: &[claude::TidyChat]) {
 /// on the clipboard too, in case the window can't jump to it.
 pub fn open_chat(account: &str, id: &str, title: &str) {
     card::unmute_chat(account, id);
+    if account == "Antigravity" {
+        open_antigravity();
+        return;
+    }
+    if account == "Kimi Code" {
+        open_kimi();
+        return;
+    }
     let Some(acc) = self::account(account) else { return };
     let link = format!("claude://code/continue?session={id}");
     let sent = crate::time::now_ms();
@@ -2542,6 +3067,90 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 let _ = a.save();
             });
         }
+        ID_AGY_OPEN => open_antigravity(),
+        ID_AGY_FOLDER => {
+            let h = antigravity::home();
+            if h.is_dir() {
+                shell_open(&h.display().to_string(), None);
+            }
+        }
+        ID_AGY_TOGGLE => {
+            with(|a| {
+                a.cfg.antigravity.enabled = !a.cfg.antigravity.enabled;
+                a.agy_sig = None;
+                let _ = a.save();
+            });
+        }
+        ID_AGY_ALERTS => {
+            with(|a| {
+                a.cfg.antigravity.alerts = !a.cfg.antigravity.alerts;
+                // A fresh baseline: chats already waiting when alerts come on are not news.
+                a.agy_watch = antigravity::Watch::default();
+                a.agy_sig = None;
+                let _ = a.save();
+            });
+        }
+        ID_AGY_MEMORY => {
+            let result = with(|a| {
+                a.cfg.antigravity.memory = !a.cfg.antigravity.memory;
+                let r = antigravity::sync_memory(&a.cfg);
+                if r.is_err() {
+                    a.cfg.antigravity.memory = !a.cfg.antigravity.memory;
+                }
+                let _ = a.save();
+                (a.cfg.antigravity.memory, r)
+            });
+            match result {
+                Some((on, Ok(_))) => log(&format!("memory rule in Antigravity's GEMINI.md: {}", if on { "added" } else { "removed" })),
+                Some((_, Err(e))) => {
+                    log(&format!("memory rule in Antigravity's GEMINI.md: {e}"));
+                    balloon("Couldn't change Antigravity's rules file", &e);
+                }
+                None => {}
+            }
+        }
+        ID_KIMI_OPEN => open_kimi(),
+        ID_KIMI_FOLDER => {
+            let h = kimi::home();
+            if h.is_dir() {
+                shell_open(&h.display().to_string(), None);
+            }
+        }
+        ID_KIMI_TOGGLE => {
+            with(|a| {
+                a.cfg.kimi.enabled = !a.cfg.kimi.enabled;
+                a.kimi_sig = None;
+                let _ = a.save();
+            });
+        }
+        ID_KIMI_ALERTS => {
+            with(|a| {
+                a.cfg.kimi.alerts = !a.cfg.kimi.alerts;
+                // A fresh baseline: chats already asking when alerts come on are not news.
+                a.kimi_watch = kimi::Watch::default();
+                a.kimi_sig = None;
+                let _ = a.save();
+            });
+        }
+        ID_KIMI_MEMORY => {
+            let result = with(|a| {
+                a.cfg.kimi.memory = !a.cfg.kimi.memory;
+                let r = kimi::sync_memory(&a.cfg);
+                if r.is_err() {
+                    a.cfg.kimi.memory = !a.cfg.kimi.memory;
+                }
+                let _ = a.save();
+                (a.cfg.kimi.memory, r)
+            });
+            match result {
+                Some((on, Ok(_))) => log(&format!("memory block in Kimi Code's AGENTS.md: {}", if on { "added" } else { "removed" })),
+                Some((_, Err(e))) => {
+                    log(&format!("memory block in Kimi Code's AGENTS.md: {e}"));
+                    balloon("Couldn't change Kimi Code's instructions file", &e);
+                }
+                None => {}
+            }
+        }
         ID_SKIP_WAIT => skip_wait(),
         ID_OPEN_ALL => open_all(),
         ID_OPEN_STARTUP => {
@@ -2566,7 +3175,21 @@ unsafe fn command(hwnd: HWND, id: usize) {
         }
         ID_VIEW_LOG => notepad(log_path()),
         ID_DASH => ui::open_dashboard(),
+        ID_BRIDGE => { msg_box(hwnd, &crate::bridge::status(), MB_OK | MB_ICONINFORMATION); }
+        ID_BRIDGE_PAUSE => {
+            if let Err(e) = crate::bridge::pause(!crate::bridge::paused()) { msg_box(hwnd, &e, MB_OK | MB_ICONINFORMATION); }
+        }
+        ID_CONTEXT => {
+            if let Err(err) = crate::context::dashboard() {
+                balloon("Context dashboard unavailable", &err.to_string());
+            }
+        }
         ID_MEMORY => ui::open_dashboard_on(1),
+        ID_PRIVATE_WORKSPACE => {
+            if let Err(note) = crate::private_workspace::open() {
+                msg_box(hwnd, &note, MB_OK | MB_ICONINFORMATION);
+            }
+        }
         ID_OBSIDIAN => {
             if let Some(note) = crate::memory::open_in_obsidian() {
                 msg_box(hwnd, &note, MB_OK | MB_ICONINFORMATION);
@@ -2698,49 +3321,91 @@ unsafe fn account_action(hwnd: HWND, name: &str, act: usize) {
                 }
             });
         }
-        A_QUIT => {
-            let text = format!(
-                "Quit {}?\n\nIts window closes completely (not just to the tray) and frees its memory. Any Claude Code chats running in it stop. Open it again from {} any time.",
-                acc.name,
-                crate::APP_NAME
-            );
-            if msg_box(hwnd, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                // Quitting on purpose: Keep running must not bring it back.
-                let cfg = with(|a| {
-                    a.quitting.insert(acc.name.clone(), Instant::now());
-                    a.seen_running.remove(&acc.name);
-                    a.closed_at.remove(&acc.name);
-                    a.cfg.clone()
-                });
-                if let Some(cfg) = cfg {
-                    let acc = acc.clone();
-                    std::thread::spawn(move || match procs::quit(&cfg, &acc) {
-                        Ok(()) => log(&format!("quit {}", acc.name)),
-                        Err(e) => launcher::note(format!("Couldn't quit {}", acc.name), e),
-                    });
-                }
-            }
-        }
+        A_QUIT => close_app_confirmed(hwnd, procs::App::Claude(acc.name.clone())),
         A_REMOVE => {
-            let dir = with(|a| claude::data_dir(&a.cfg, &acc)).unwrap_or_default();
-            let text = format!(
-                "Remove {} from the list?\n\nIts window and sign-in stay in\n{}\nso adding it again with the same name brings it back.",
-                acc.name,
-                dir.display()
-            );
-            if msg_box(hwnd, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                with(|a| {
-                    a.cfg.accounts.retain(|x| x.name != acc.name);
-                    a.cfg.hotkeys.remove(&format!("account:{}", acc.name));
-                    if a.cfg.chrome_account.eq_ignore_ascii_case(&acc.name) {
-                        a.cfg.chrome_account.clear();
-                    }
-                    let _ = a.save();
-                    log(&format!("removed account {}", acc.name));
-                });
-            }
+            remove_account(hwnd, &acc.name);
         }
         _ => {}
+    }
+}
+
+/// Take a Claude account off the list, from the tray menu or the flyout's edit form.
+/// Its folder, sign-in and chats stay on disk, so adding it again with the same
+/// name brings it back. True when it was removed.
+pub fn remove_account(owner: HWND, name: &str) -> bool {
+    let Some((acc, dir)) = with(|a| {
+        a.reload_if_changed();
+        a.cfg.find(name).cloned().map(|acc| {
+            let dir = claude::data_dir(&a.cfg, &acc);
+            (acc, dir)
+        })
+    })
+    .flatten() else {
+        return false;
+    };
+    if acc.default_profile {
+        msg_box(owner, &format!("{} is the normal Claude profile, so it stays on the list.", acc.name), MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    let text = format!(
+        "Remove {} from the list?\n\nIts window and sign-in stay in\n{}\nso adding it again with the same name brings it back.",
+        acc.name,
+        dir.display()
+    );
+    if msg_box(owner, &text, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return false;
+    }
+    with(|a| {
+        a.cfg.accounts.retain(|x| x.name != acc.name);
+        a.cfg.hotkeys.remove(&format!("account:{}", acc.name));
+        if a.cfg.chrome_account.eq_ignore_ascii_case(&acc.name) {
+            a.cfg.chrome_account.clear();
+        }
+        match a.save() {
+            Ok(()) => {
+                log(&format!("removed account {}", acc.name));
+                true
+            }
+            Err(e) => {
+                balloon(&format!("Couldn't remove {}", acc.name), &e);
+                false
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// The flyout's close button and "Quit this window...": ask first (the answer defaults to No, so
+/// an accidental click or Enter changes nothing), then close the app's window for real and end
+/// what it started. Only the app the row names, by process id; never anything else.
+pub fn close_app_confirmed(hwnd: HWND, app: procs::App) {
+    let (name, what) = match &app {
+        procs::App::Claude(n) => (n.clone(), "Any Claude Code chats running in it stop."),
+        procs::App::Codex(n) => (n.clone(), "Anything running in it stops."),
+        procs::App::Antigravity => ("Antigravity".to_string(), "Anything running in it stops."),
+        procs::App::Kimi => ("Kimi Code".to_string(), "Anything running in it stops."),
+    };
+    let text = format!(
+        "Close {name}?\n\nIts window closes completely (not just to the tray) and everything it started is ended, which frees its memory. Unsaved work in it is lost. {what}\n\nOpen it again from {} any time.",
+        crate::APP_NAME
+    );
+    if msg_box(hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+        return;
+    }
+    let cfg = with(|a| {
+        if let procs::App::Claude(n) = &app {
+            // Quitting on purpose: Keep running must not bring it back.
+            a.quitting.insert(n.clone(), Instant::now());
+            a.seen_running.remove(n);
+            a.closed_at.remove(n);
+        }
+        a.cfg.clone()
+    });
+    if let Some(cfg) = cfg {
+        std::thread::spawn(move || match procs::close_app(&cfg, &app) {
+            Ok(()) => log(&format!("closed {name}")),
+            Err(e) => launcher::note(format!("Couldn't close {name}"), e),
+        });
     }
 }
 
@@ -2752,12 +3417,13 @@ fn begin_startup(app: &mut App) {
     let hwnd = app.hwnd as usize;
     // The Drive check itself runs on the thread below: while Drive is mounting,
     // reading K: can block, and the tray must stay responsive.
-    if !w.enabled || w.path.trim().is_empty() {
+    let wpath = w.resolved_path();
+    if !w.enabled || wpath.trim().is_empty() {
         log("startup: opening accounts (Drive wait is off)");
         unsafe { PostMessageW(hwnd as HWND, WM_DRIVE, 0, 0) };
         return;
     }
-    log(&format!("startup: waiting for {}", w.path));
+    log(&format!("startup: waiting for {}", wpath));
     app.waiting_since = Some(Instant::now());
     app.update_tip();
     unsafe { SetTimer(app.hwnd, TIMER_NAG, 180_000, None) };
@@ -2768,7 +3434,7 @@ fn begin_startup(app: &mut App) {
             if SKIP_WAIT.load(Ordering::SeqCst) {
                 break 1;
             }
-            if claude::drive_ready(&w.path) {
+            if claude::drive_ready(&wpath) {
                 break 0;
             }
             if w.timeout_minutes > 0 && started.elapsed() > limit {
@@ -2870,6 +3536,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TIMER => {
+            let _io = crate::ioprof::section(match wp {
+                TIMER_ICON => "T icon",
+                TIMER_DEBOUNCE => "T debounce(all)",
+                TIMER_WATCHDOG => "T watchdog",
+                TIMER_DOCTOR => "T doctor",
+                TIMER_CODEX_FIND => "T codex-find",
+                TIMER_NUDGE => "T nudge(60s)",
+                TIMER_CARD_SEEN => "T card-seen(2s,all)",
+                TIMER_GOAL => "T goal",
+                TIMER_LEAK => "T leak(tick)",
+                TIMER_MEMORY => "T memory(timer)",
+                _ => "T other",
+            });
             match wp {
                 TIMER_NUDGE => {
                     if let Some(cfg) = with(|a| a.cfg.clone()) {
@@ -2882,17 +3561,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_GOAL => {
                     with(|a| a.release_goal_held());
                 }
+                TIMER_LEAK => {
+                    crate::leak::tick(&LEAK_LIMITS);
+                }
                 TIMER_MEMORY => {
-                    if let Some(cfg) = with(|a| a.cfg.clone()) {
-                        std::thread::spawn(move || {
-                            crate::memory::harvest(&cfg);
-                        });
-                    }
+                    std::thread::spawn(|| {
+                        let _g = crate::ioprof::section("thread memory commit");
+                        crate::memory::save_day();
+                    });
                 }
                 TIMER_CARD_SEEN => {
                     with(|a| {
-                        a.close_seen_cards();
-                        a.poll_inbox_and_away();
+                        {
+                            let _g = crate::ioprof::section(" close_seen_cards");
+                            a.close_seen_cards();
+                        }
+                        {
+                            let _g = crate::ioprof::section(" poll_inbox_and_away");
+                            a.poll_inbox_and_away();
+                        }
+                        let _g = crate::ioprof::section(" poll_alarms(ui part)");
                         a.poll_alarms();
                     });
                 }
@@ -2905,18 +3593,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let kinds = with(|a| std::mem::take(&mut a.pending)).unwrap_or(0);
                     with(|a| {
                         if kinds & CHANGED_CONFIG != 0 {
+                            let _g = crate::ioprof::section(" debounce:config");
                             a.reload_if_changed();
                         }
                         if kinds & (CHANGED_LOCK | CHANGED_CONFIG) != 0 {
+                            let _g = crate::ioprof::section(" debounce:running_changed");
                             a.running_changed();
                         }
                         if kinds & (CHANGED_USAGE | CHANGED_CONFIG) != 0 {
+                            let _g = crate::ioprof::section(" debounce:usage_changed");
                             a.usage_changed();
                         }
                         if kinds & CHANGED_EVENT != 0 {
+                            let _g = crate::ioprof::section(" debounce:events_changed");
                             a.events_changed();
                         }
                     });
+                    let _g = crate::ioprof::section(" debounce:ui_refresh");
                     ui::refresh();
                 }
                 TIMER_WATCHDOG => {
@@ -2925,7 +3618,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_NAG => {
                     KillTimer(hwnd, TIMER_NAG);
                     with(|a| {
-                        let text = format!("Claude opens once {} is ready. Click the tray icon and choose Open now to skip.", a.cfg.wait_for_drive.path);
+                        let text = format!("Claude opens once {} is ready. Click the tray icon and choose Open now to skip.", a.cfg.wait_for_drive.resolved_path());
                         a.alert("Still waiting for Google Drive", &text, None, card::Action::Show);
                     });
                 }
@@ -3032,6 +3725,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DESTROY => {
             tags::shutdown();
             card::close_all();
+            // Drawing resources left for the end of the process are freed after Windows has stopped its
+            // thread pool, which crashed Hive on every exit with its window open.
+            ui::release_for_exit();
             with(|a| {
                 a.remove_icon();
                 UnregisterHotKey(a.hwnd, HOTKEY_ID);
@@ -3047,7 +3743,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }) == Some(true)
             {
                 KillTimer(hwnd, TIMER_ICON);
+            } else {
+                // The taskbar may not be ready yet (or the call failed): keep trying every 2 s, as at start.
+                SetTimer(hwnd, TIMER_ICON, 2000, None);
             }
+            0
+        }
+        WM_CONTEXT_DONE => {
+            balloon("Hive Context", match wp {
+                0 => "Your wait completed.",
+                1 => "The wait timed out or returned an error.",
+                _ => "Could not open the context report.",
+            });
             0
         }
         WM_SHOWDASH => {
@@ -3104,11 +3811,11 @@ pub fn tell_expect(name: &str) {
 
 pub fn run(start: Start) {
     unsafe {
-        let mutex_name = wide("Local\\Hive.Tray");
+        let mutex_name = wide(if crate::ioprof::on() { "Local\\Hive.Tray.Ioprof" } else { "Local\\Hive.Tray" });
         let _mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running: show its flyout (or the Add form) instead.
-            if !matches!(start, Start::Startup) {
+            if !matches!(start, Start::Startup | Start::Quiet) {
                 let class = wide(CLASS);
                 let h = FindWindowW(class.as_ptr(), null());
                 if !h.is_null() {
@@ -3129,7 +3836,9 @@ pub fn run(start: Start) {
         };
         // After a rename (Claude Accounts, then Switchboard): the startup entry and Codex's notify setting
         // name this exe (each changes only when it still names the old one).
-        move_startup_entry();
+        if !crate::ioprof::on() {
+            move_startup_entry();
+        }
         if cfg.codex.alerts {
             if let Err(e) = codex::set_alerts(&cfg, true) {
                 log(&format!("codex alerts: couldn't check the notify setting: {e}"));
@@ -3143,7 +3852,7 @@ pub fn run(start: Start) {
         let small = if small.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { small };
         let tray = tray_icon().unwrap_or(small);
 
-        let class = wide(CLASS);
+        let class = wide(own_class());
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wndproc),
@@ -3171,6 +3880,7 @@ pub fn run(start: Start) {
                 hwnd,
                 icon: tray,
                 icon_added: false,
+                cfg_base: cfg.snapshot(),
                 cfg,
                 cfg_mtime: mtime(),
                 cfg_broken: false,
@@ -3193,12 +3903,20 @@ pub fn run(start: Start) {
                 pending_open: None,
                 pending_chat: None,
                 events_at: 0,
+                trim_gate: events::TrimGate::default(),
                 alerted: HashMap::new(),
                 balloon_at: std::cell::Cell::new(None),
                 summary_day: None,
                 usage_now: Vec::new(),
                 inbox_watch: card::InboxWatch::default(),
                 inbox_checked: None,
+                agy_watch: antigravity::Watch::default(),
+                agy_sig: None,
+                agy_fails: 0,
+                agy_checked: None,
+                kimi_watch: kimi::Watch::default(),
+                kimi_sig: None,
+                kimi_checked: None,
                 coordinator_seen: std::cell::RefCell::new(None),
                 away: card::Away::default(),
                 alarms: card::AlarmState::load(),
@@ -3223,21 +3941,29 @@ pub fn run(start: Start) {
         SetTimer(hwnd, TIMER_DOCTOR, 20_000, None);
         SetTimer(hwnd, TIMER_NUDGE, 60_000, None);
         SetTimer(hwnd, TIMER_CARD_SEEN, 2_000, None);
-        SetTimer(hwnd, TIMER_MEMORY, 30 * 60_000, None);
-        // A first harvest once startup has settled.
-        if let Some(cfg) = with(|a| a.cfg.clone()) {
-            std::thread::spawn(move || {
+        if !crate::ioprof::on() {
+            SetTimer(hwnd, TIMER_MEMORY, 30 * 60_000, None);
+        }
+        if !crate::ioprof::on() {
+            SetTimer(hwnd, TIMER_LEAK, LEAK_LIMITS.every.as_millis() as u32, None);
+        }
+        crate::ioprof::start_reporter();
+        // A first look once startup has settled.
+        if !crate::ioprof::on() {
+            std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(120));
-                crate::memory::harvest(&cfg);
+                let _g = crate::ioprof::section("thread memory commit");
+                crate::memory::save_day();
             });
         }
         log(&format!(
             "tray started ({}, front window {})",
-            match start { Start::Startup => "startup", Start::AddDialog => "add", Start::Normal => "manual" },
+            match start { Start::Quiet => "quiet", Start::Startup => "startup", Start::AddDialog => "add", Start::Normal => "manual" },
             crate::win::foreground_class()
         ));
 
         match start {
+            Start::Quiet => {}
             Start::Startup => {
                 with(begin_startup);
             }
@@ -3268,6 +3994,24 @@ pub fn run(start: Start) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_command_gives_its_program() {
+        let exe = |c: &str| exe_in_command(c).map(|p| p.display().to_string());
+        assert_eq!(exe(r#""C:\My Tools\Hive.exe" --startup"#).as_deref(), Some(r"C:\My Tools\Hive.exe"));
+        assert_eq!(exe(r"C:\Tools\Hive.exe --startup").as_deref(), Some(r"C:\Tools\Hive.exe"));
+        assert_eq!(exe(""), None);
+        assert_eq!(exe(r#""""#), None);
+    }
+
+    #[test]
+    fn goal_log_is_once_per_chat_per_hour() {
+        let mut seen = HashMap::new();
+        assert!(goal_log_due(&mut seen, "a", 1000));
+        assert!(!goal_log_due(&mut seen, "a", 1000 + 3599));
+        assert!(goal_log_due(&mut seen, "b", 1001));
+        assert!(goal_log_due(&mut seen, "a", 1000 + 3600));
+    }
 
     fn st(name: &str, week: u8, five: u8, reset: Option<u64>) -> Standing {
         Standing { name: name.into(), week, five, reset, unc: 0 }
@@ -3307,5 +4051,35 @@ mod tests {
         // "Use next" off, or nobody with room: no button.
         assert_eq!(continue_target("Max", &all, 0), None);
         assert_eq!(continue_target("Max", &[a("Max", 99, 0, 1), a("Pro", 97, 0, 2)], 95), None);
+    }
+
+    // ---- card 189: a second request from the same chat always shows --------------------------
+
+    fn alerted(kind: &str, message: &str) -> Alerted {
+        Alerted { kind: kind.into(), message: message.into(), at: Instant::now() }
+    }
+
+    #[test]
+    fn two_different_requests_from_one_chat_both_show() {
+        let s = Duration::from_secs;
+        for kind in ["notify", "ask"] {
+            let a = alerted(kind, "Claude needs your permission to use Bash");
+            assert!(!a.repeats(kind, "Claude needs your permission to use Edit", s(5)), "{kind}: 5 s apart");
+            assert!(!a.repeats(kind, "Claude needs your permission to use Edit", s(0)), "{kind}: at once");
+            assert!(!a.repeats(kind, "Claude needs your permission to use Bash", s(5)), "{kind}: the same tool again 5 s later");
+        }
+    }
+
+    #[test]
+    fn the_same_request_repeated_shows_once() {
+        let s = Duration::from_secs;
+        for kind in ["notify", "ask"] {
+            let a = alerted(kind, "Claude needs your permission to use Bash");
+            assert!(a.repeats(kind, "Claude needs your permission to use Bash", s(1)));
+        }
+        // Finished turns keep their 30 s, whatever they say.
+        let a = alerted("stop", "Done.");
+        assert!(a.repeats("stop", "All done.", s(29)) && !a.repeats("stop", "Done.", s(30)));
+        assert!(!a.repeats("ask", "Done.", s(1)));
     }
 }

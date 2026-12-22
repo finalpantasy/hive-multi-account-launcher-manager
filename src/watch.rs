@@ -148,19 +148,50 @@ fn close(w: Watch) {
     }
 }
 
+/// How long to sleep before retrying folders that could not be opened yet.
+const RETRY_MS: u32 = 30_000;
+const WAIT_TIMEOUT_CODE: u32 = 258;
+/// What the tray refreshes after a watch is (re)built: changes may have landed in the gap.
+const CATCH_UP: usize = CHANGED_CONFIG | CHANGED_LOCK | CHANGED_USAGE | CHANGED_EVENT;
+
+fn post(kinds: usize) {
+    if kinds != 0 {
+        unsafe { PostMessageW(HWND.load(Ordering::SeqCst) as _, WM_WATCH, kinds, 0) };
+    }
+}
+
 fn run() {
     let reset = RESET.load(Ordering::SeqCst) as HANDLE;
     loop {
         let dirs = DIRS.lock().unwrap().clone();
-        let mut watches: Vec<Watch> = dirs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| open(d, i == 0))
-            .collect();
+        // One slot per folder: a folder that does not exist yet stays None and is retried.
+        let mut watches: Vec<Option<Watch>> = dirs.iter().enumerate().map(|(i, d)| open(d, i == 0)).collect();
+        post(CATCH_UP);
         loop {
             let mut handles: Vec<HANDLE> = vec![reset];
-            handles.extend(watches.iter().map(|w| w.event));
-            let r = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+            let mut slots: Vec<usize> = Vec::new();
+            for (s, w) in watches.iter().enumerate() {
+                if let Some(w) = w {
+                    handles.push(w.event);
+                    slots.push(s);
+                }
+            }
+            let any_missing = slots.len() < watches.len();
+            let wait = if any_missing { RETRY_MS } else { INFINITE };
+            let r = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait) };
+            if r == WAIT_TIMEOUT_CODE {
+                let mut opened = false;
+                for (s, w) in watches.iter_mut().enumerate() {
+                    if w.is_none() {
+                        *w = open(&dirs[s], s == 0);
+                        opened |= w.is_some();
+                    }
+                }
+                if opened {
+                    post(CATCH_UP);
+                }
+                continue;
+            }
             let i = r.wrapping_sub(WAIT_OBJECT_0) as usize;
             if i == 0 {
                 break; // folder list changed: rebuild
@@ -169,17 +200,20 @@ fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(2)); // wait error: don't spin
                 break;
             }
-            let w = &mut watches[i - 1];
+            let slot = slots[i - 1];
+            let w = watches[slot].as_mut().unwrap();
             let kinds = w.collect();
-            if !w.arm() {
-                std::thread::sleep(std::time::Duration::from_secs(2)); // folder gone: don't spin
-                break;
-            }
-            if kinds != 0 {
-                unsafe { PostMessageW(HWND.load(Ordering::SeqCst) as _, WM_WATCH, kinds, 0) };
+            let armed = w.arm();
+            post(kinds); // never drop what was just collected
+            if !armed {
+                // Folder gone (deleted or unmounted): drop its watch and retry it on the next timeout.
+                if let Some(w) = watches[slot].take() {
+                    close(w);
+                }
+                post(CATCH_UP);
             }
         }
-        for w in watches {
+        for w in watches.into_iter().flatten() {
             close(w);
         }
     }

@@ -45,6 +45,8 @@ impl Action {
     /// The action button's label; None for "just show the flyout" (click the card instead).
     fn label(&self) -> Option<String> {
         match self {
+            Action::Chat(a, ..) if a == "Antigravity" => Some("Open Antigravity".into()),
+            Action::Chat(a, ..) if a == "Kimi Code" => Some("Open Kimi Code".into()),
             Action::Chat(..) => Some("Open chat".into()),
             Action::Open(n) => Some(format!("Open {n}")),
             Action::Show | Action::Waiting => None,
@@ -82,8 +84,9 @@ struct Card {
     tracking: bool,
     /// Clickable areas from the last paint, in DIPs.
     hits: Vec<([f32; 4], CardHit)>,
-    /// Height in pixels.
+    /// Height in pixels, at `scale`.
     h: i32,
+    scale: f32,
     /// The chat it is about (account, chat id): a newer alert for it replaces this card.
     chat: Option<(String, String)>,
     /// What happened ("notify", "ask", "stop", "codex"); empty for other alerts.
@@ -92,6 +95,8 @@ struct Card {
     count: u32,
     /// When it last showed something new (ms): opening its chat after this closes it.
     at_ms: u64,
+    /// A permission request: Some(blink). It has no timeout and is the last to wait.
+    perm: Option<bool>,
 }
 
 /// An alert that did not fit on screen, waiting for a free spot.
@@ -108,6 +113,7 @@ struct Queued {
     count: u32,
     /// When it last had something new (ms).
     at_ms: u64,
+    perm: Option<bool>,
 }
 
 impl Queued {
@@ -116,7 +122,7 @@ impl Queued {
             Action::Chat(a, ..) | Action::Open(a) | Action::ContinueIn(a, ..) | Action::Coordinator(a, ..) if !a.is_empty() => Some(a.clone()),
             _ => None,
         };
-        Queued { account, title: title.into(), text: text.into(), badge, action, stay, left: stay as i64 * 1000, chat: None, kind: String::new(), count: 1, at_ms: crate::time::now_ms() }
+        Queued { account, title: title.into(), text: text.into(), badge, action, stay, left: stay as i64 * 1000, chat: None, kind: String::new(), count: 1, at_ms: crate::time::now_ms(), perm: None }
     }
 
     /// Take a newer alert for the same chat: its words, its kind, a fresh stay-up time.
@@ -131,6 +137,7 @@ impl Queued {
         self.action = n.action.clone();
         self.kind = n.kind.clone();
         self.stay = n.stay;
+        self.perm = n.perm;
         self.left = n.left;
         self.at_ms = n.at_ms;
     }
@@ -159,6 +166,12 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 thread_local! {
     /// The last card position read from the settings (the settings are busy during a re-entrant call).
     static POSITION: RefCell<(String, Option<usize>, String)> = RefCell::new((String::new(), None, "bottom_right".into()));
+}
+
+/// Tell the cards where they go. The tray calls this before a card it shows while its settings are held
+/// (every alert): `position` can't read them then, and right after a start it had nothing to fall back on.
+pub fn set_position(monitor: &str, index: Option<usize>, corner: &str) {
+    POSITION.with(|c| *c.borrow_mut() = (monitor.to_string(), index, corner.to_string()));
 }
 
 /// (monitor device name, its left-to-right index, corner) from the settings.
@@ -271,12 +284,68 @@ pub fn close_chat(account: &str, chat: &str) {
     }
 }
 
+/// The chat moved on, so what it asked permission for is answered: close its permission card,
+/// on screen or waiting. Its other cards stay.
+pub fn close_perm(account: &str, chat: &str) {
+    let Some(key) = chat_key(account, chat) else { return };
+    let gone = WAITING.with(|w| {
+        let mut w = w.borrow_mut();
+        let n = w.len();
+        w.retain(|q| q.perm.is_none() || q.chat.as_ref() != Some(&key));
+        n != w.len()
+    });
+    let shown: Vec<HWND> = CARDS.with(|c| c.borrow().iter().filter(|k| k.perm.is_some() && k.chat.as_ref() == Some(&key)).map(|k| k.hwnd).collect());
+    if gone && shown.is_empty() {
+        restack();
+    }
+    for h in shown {
+        close(h);
+    }
+}
+
+/// Permission cards already on screen or waiting follow a change of the blink setting.
+pub fn set_blink(blink: bool) {
+    WAITING.with(|w| w.borrow_mut().iter_mut().for_each(|q| q.perm = reblink(q.perm, blink)));
+    let changed: Vec<(HWND, bool)> = CARDS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.iter_mut().filter(|k| k.perm.is_some_and(|b| b != blink)).map(|k| {
+            k.perm = reblink(k.perm, blink);
+            (k.hwnd, needs_timer(k.stay, k.perm))
+        }).collect()
+    });
+    for (hwnd, timer) in changed {
+        unsafe {
+            if timer {
+                SetTimer(hwnd, TIMER, TICK_MS, None);
+            } else {
+                KillTimer(hwnd, TIMER);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
+/// A permission card's blink choice after the setting changed; other cards have none.
+fn reblink(perm: Option<bool>, blink: bool) -> Option<bool> {
+    perm.map(|_| blink)
+}
+
 /// A chat alert: one card per chat. A newer alert for a chat that already has a card
 /// (on screen or waiting) replaces what that card says, in its place in the stack,
 /// and restarts its time (2026-10-15: show only the latest one for that chat).
+#[allow(dead_code)]
 pub fn show_chat(chat: &str, kind: &str, title: &str, text: &str, badge: Option<(String, u32)>, action: Action, stay: u32) {
+    show_chat_perm(chat, kind, title, text, badge, action, stay, None)
+}
+
+/// `show_chat` for a chat that may be waiting on permission: `perm` is Some(blink) for a permission
+/// request. That card ignores `stay`: it stays until opened, dismissed or closed.
+#[allow(clippy::too_many_arguments)]
+pub fn show_chat_perm(chat: &str, kind: &str, title: &str, text: &str, badge: Option<(String, u32)>, action: Action, stay: u32, perm: Option<bool>) {
+    let stay = if perm.is_some() { 0 } else { stay };
     let mut q = Queued::new(title, text, badge, action, stay);
     q.kind = kind.into();
+    q.perm = perm;
     q.chat = chat_key(q.account.as_deref().unwrap_or(""), chat);
     let Some(key) = q.chat.clone() else {
         if let Some(card) = make(q) {
@@ -285,6 +354,7 @@ pub fn show_chat(chat: &str, kind: &str, title: &str, text: &str, badge: Option<
         return restack();
     };
     let h = card_size(&q.text, q.action.label().is_some(), true).1;
+    let scale = screen().1;
     let on_screen = CARDS.with(|c| {
         let mut c = c.borrow_mut();
         let k = c.iter_mut().find(|k| k.chat.as_ref() == Some(&key) && is_alarm_kind(&k.kind) == is_alarm_kind(&q.kind))?;
@@ -298,15 +368,17 @@ pub fn show_chat(chat: &str, kind: &str, title: &str, text: &str, badge: Option<
         k.action = q.action.clone();
         k.kind = q.kind.clone();
         k.stay = q.stay;
+        k.perm = q.perm;
         k.left = q.left;
         k.h = h;
+        k.scale = scale;
         k.at_ms = crate::time::now_ms();
-        Some((k.hwnd, k.stay, k.count))
+        Some((k.hwnd, needs_timer(k.stay, k.perm), k.count))
     });
-    if let Some((hwnd, stay, count)) = on_screen {
+    if let Some((hwnd, timer, count)) = on_screen {
         unsafe {
             SetWindowTextW(hwnd, wide(title).as_ptr());
-            if stay > 0 {
+            if timer {
                 SetTimer(hwnd, TIMER, TICK_MS, None);
             } else {
                 KillTimer(hwnd, TIMER);
@@ -315,6 +387,15 @@ pub fn show_chat(chat: &str, kind: &str, title: &str, text: &str, badge: Option<
         }
         crate::log(&format!("card for this chat updated in place ({count} alerts)"));
         return restack();
+    }
+    // A permission request leaves the waiting list and shows now: `restack` sends another card to
+    // wait in its place.
+    if q.perm.is_some() {
+        if let Some(mut x) = WAITING.with(|w| take_waiting(&mut w.borrow_mut(), &key, &q.kind)) {
+            x.update(&q);
+            crate::log(&format!("waiting card for this chat shown: it asks permission ({} alerts)", x.count));
+            q = x;
+        }
     }
     let waiting = WAITING.with(|w| {
         let mut w = w.borrow_mut();
@@ -330,6 +411,12 @@ pub fn show_chat(chat: &str, kind: &str, title: &str, text: &str, badge: Option<
         CARDS.with(|c| c.borrow_mut().push(card));
     }
     restack();
+}
+
+/// Take a chat's waiting alert out of the list (alarm cards and state cards are apart).
+fn take_waiting(w: &mut Vec<Queued>, key: &(String, String), kind: &str) -> Option<Queued> {
+    let i = w.iter().position(|x| x.chat.as_ref() == Some(key) && is_alarm_kind(&x.kind) == is_alarm_kind(kind))?;
+    Some(w.remove(i))
 }
 
 /// A card's window (not shown yet).
@@ -388,10 +475,12 @@ fn make(q: Queued) -> Option<Card> {
             tracking: false,
             hits: Vec::new(),
             h,
+            scale: screen().1,
             chat: q.chat,
             kind: q.kind,
             count: q.count,
             at_ms: q.at_ms,
+            perm: q.perm,
         })
     }
 }
@@ -400,6 +489,12 @@ fn make(q: Queued) -> Option<Card> {
 fn card_size(text: &str, buttons: bool, snooze: bool) -> (i32, i32) {
     let (_, s, _) = screen();
     ((ui::CARD_W * s).round() as i32, (ui::card_height(text, buttons, snooze) * s).round() as i32)
+}
+
+/// A height sized for one monitor's scale, in another's pixels. (The window's own DPI is no guide: a new
+/// card's window starts on the primary monitor, already sized for the one it is going to.)
+fn rescale(h: i32, from: f32, to: f32) -> i32 {
+    if from <= 0.0 || from == to { h } else { (h as f32 / from * to).round() as i32 }
 }
 
 fn is_summary(k: &Card) -> bool {
@@ -420,10 +515,8 @@ fn restack() {
     // for a different scale: resize its pixel height from its DIPs.
     CARDS.with(|c| {
         for k in c.borrow_mut().iter_mut() {
-            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(k.hwnd) };
-            if dpi >= 96 && k.h > 0 {
-                k.h = ((k.h as f32 * 96.0 / dpi as f32) * s).round() as i32;
-            }
+            k.h = rescale(k.h, k.scale, s);
+            k.scale = s;
         }
     });
     let room = work.bottom - work.top - (24.0 * s) as i32;
@@ -435,12 +528,18 @@ fn restack() {
         n <= MAX_CARDS && hs.iter().sum::<i32>() + if summary { summary_h } else { 0 } + gap * n.saturating_sub(1) as i32 <= room
     };
     // Room again: the newest waiting alert comes back.
-    while let Some(q) = WAITING.with(|w| w.borrow_mut().pop()) {
+    while let Some(q) = WAITING.with(|w| {
+        let mut w = w.borrow_mut();
+        let perms: Vec<bool> = w.iter().map(|q| q.perm.is_some()).collect();
+        next_waiting(&perms).map(|i| w.remove(i))
+    }) {
         let still_waiting = WAITING.with(|w| !w.borrow().is_empty());
         let mut hs = alert_heights();
         hs.push(card_size(&q.text, q.action.label().is_some(), q.chat.is_some()).1);
         if !fits(&hs, still_waiting) {
+            // Put back in its place: a permission request returns first, so it goes last.
             WAITING.with(|w| w.borrow_mut().push(q));
+            WAITING.with(|w| w.borrow_mut().sort_by_key(|q| q.perm.is_some()));
             break;
         }
         if let Some(card) = make(q) {
@@ -463,8 +562,8 @@ fn restack() {
             let mut c = c.borrow_mut();
             // The oldest card waits, but never the one that just changed (an update in
             // place can make a card taller): its news must stay in sight.
-            let newest = c.iter().filter(|k| !is_summary(k)).map(|k| k.at_ms).max();
-            let i = c.iter().position(|k| !is_summary(k) && Some(k.at_ms) != newest)?;
+            let rows: Vec<(bool, bool, u64)> = c.iter().map(|k| (is_summary(k), k.perm.is_some(), k.at_ms)).collect();
+            let i = evict_index(&rows)?;
             Some(c.remove(i))
         });
         let Some(k) = gone else { break };
@@ -472,23 +571,63 @@ fn restack() {
             KillTimer(k.hwnd, TIMER);
             DestroyWindow(k.hwnd);
         }
-        let q = Queued { account: k.account, title: k.title, text: k.text, badge: k.badge, action: k.action, stay: k.stay, left: k.left, chat: k.chat, kind: k.kind, count: k.count, at_ms: k.at_ms };
+        let q = Queued { account: k.account, title: k.title, text: k.text, badge: k.badge, action: k.action, stay: k.stay, left: k.left, chat: k.chat, kind: k.kind, count: k.count, at_ms: k.at_ms, perm: k.perm };
         // Newer than everything already waiting: it goes last (oldest first).
         WAITING.with(|w| w.borrow_mut().push(q));
     }
     sync_summary();
     layout();
-    let shown: Vec<(HWND, u32)> = CARDS.with(|c| c.borrow().iter().map(|k| (k.hwnd, k.stay)).collect());
-    for (hwnd, stay) in shown {
+    let shown: Vec<(HWND, bool)> = CARDS.with(|c| c.borrow().iter().map(|k| (k.hwnd, needs_timer(k.stay, k.perm))).collect());
+    for (hwnd, timer) in shown {
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                if stay > 0 {
+                if timer {
                     SetTimer(hwnd, TIMER, TICK_MS, None);
                 }
             }
         }
     }
+}
+
+/// Whether a card needs its repaint timer: a countdown, or a blinking permission request.
+fn needs_timer(stay: u32, perm: Option<bool>) -> bool {
+    stay > 0 || perm == Some(true)
+}
+
+/// The pulse: bright for half a second, dim for half a second (1 Hz).
+fn pulse_bright(now_ms: u64) -> bool {
+    (now_ms / 500) % 2 == 0
+}
+
+/// What the card paints for `perm` (Some(blink)): Some(bright). A steady card stays bright.
+fn pulse_phase(perm: Option<bool>, now_ms: u64) -> Option<bool> {
+    perm.map(|blink| !blink || pulse_bright(now_ms))
+}
+
+/// Whether Windows has animations on ("show animations in Windows"). Fails to on.
+pub fn animations_on() -> bool {
+    let mut on: i32 = 1;
+    let ok = unsafe { SystemParametersInfoW(0x1042, 0, &mut on as *mut i32 as *mut core::ffi::c_void, 0) };
+    ok == 0 || on != 0
+}
+
+/// Which card goes back to waiting when the stack is too full: the oldest one that is not the
+/// summary, not the one that just changed and not a permission request. Rows are (summary,
+/// permission, at_ms). With permission requests filling the stack, an ordinary card waits even when
+/// it is the newest, and only then the oldest permission request: cards never run off the screen.
+fn evict_index(rows: &[(bool, bool, u64)]) -> Option<usize> {
+    let newest = rows.iter().filter(|r| !r.0).map(|r| r.2).max();
+    let asks = rows.iter().any(|r| !r.0 && r.1);
+    rows.iter()
+        .position(|r| !r.0 && !r.1 && Some(r.2) != newest)
+        .or_else(|| rows.iter().position(|r| asks && !r.0 && !r.1))
+        .or_else(|| rows.iter().position(|r| !r.0 && Some(r.2) != newest))
+}
+
+/// Which waiting alert comes back first: the newest permission request, else the newest alert.
+fn next_waiting(perms: &[bool]) -> Option<usize> {
+    perms.iter().rposition(|p| *p).or(perms.len().checked_sub(1))
 }
 
 /// The "N more waiting" card on top of the stack: there exactly while alerts wait.
@@ -668,11 +807,11 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_PAINT => {
             let view = CARDS.with(|c| {
                 c.borrow().iter().find(|k| k.hwnd == hwnd).map(|k| {
-                    (k.title.clone(), k.text.clone(), k.badge.clone(), k.primary.clone(), k.stay, k.left, k.hover, k.count, k.chat.is_some(), k.chat.as_ref().is_some_and(|(_, id)| id.starts_with("local_")))
+                    (k.title.clone(), k.text.clone(), k.badge.clone(), k.primary.clone(), k.stay, k.left, k.hover, k.count, k.chat.is_some(), k.chat.as_ref().is_some_and(|(_, id)| id.starts_with("local_")), k.perm)
                 })
             });
             match view {
-                Some((title, text, badge, primary, stay, left, hover, count, snooze, mute)) => {
+                Some((title, text, badge, primary, stay, left, hover, count, snooze, mute, perm)) => {
                     let v = CardView {
                         title: &title,
                         text: &text,
@@ -684,6 +823,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         count,
                         snooze,
                         mute,
+                        perm: pulse_phase(perm, crate::time::now_ms()),
                     };
                     let hits = ui::paint_card(hwnd, &v);
                     CARDS.with(|c| {
@@ -780,7 +920,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if k.hover.is_none() {
                     k.left -= TICK_MS as i64;
                 }
-                Some(k.left <= 0)
+                Some(k.stay > 0 && k.left <= 0)
             });
             match expired {
                 Some(true) => close(hwnd),
@@ -838,6 +978,9 @@ pub struct InboxFound {
 /// not raise it again. Posts the recipient's own hook already read (`<to>.cursor`) are skipped.
 #[derive(Default)]
 pub struct InboxWatch {
+    /// True after the first look at the folder: a recipient file first seen later is new
+    /// (its posts are news), while one already there at the first look is history.
+    primed: bool,
     /// recipient -> (size, modified, offset handled up to)
     seen: std::collections::HashMap<String, (u64, Option<std::time::SystemTime>, u64)>,
 }
@@ -851,6 +994,7 @@ impl InboxWatch {
         use std::io::{Read, Seek, SeekFrom};
         let mut out = InboxFound::default();
         let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        let primed = std::mem::replace(&mut self.primed, true);
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let Some(to) = name.strip_suffix(".jsonl") else { continue };
@@ -865,7 +1009,10 @@ impl InboxWatch {
             let mut start = match known {
                 Some((_, _, o)) => o.max(cursor),
                 None if tray_file.exists() => offset_in(&tray_file).max(cursor),
-                // First sight of this file with no record of ours: old posts are history.
+                // First sight of this file with no record of ours: at the tray's first look its
+                // posts are history; a file that appears later is new, so read it from the
+                // start (the age limit below still skips stale posts).
+                None if primed => 0,
                 None => len,
             };
             if start > len {
@@ -1267,14 +1414,49 @@ pub fn transcript_created(projects: &std::path::Path, session: &str) -> Option<u
     if session.is_empty() || session.contains(['/', '\\', '.']) {
         return None;
     }
-    let name = format!("{session}.jsonl");
-    for e in std::fs::read_dir(projects).ok()?.flatten() {
-        if let Ok(m) = std::fs::metadata(e.path().join(&name)) {
-            let t = m.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            return Some(t.as_secs());
+    // A transcript's creation time never changes, so remember what was found (the 2-minute scan asks
+    // for every worker chat, and each ask walked every project folder). A miss is remembered too and
+    // retried only after MISS_RETRY, so chats with no transcript yet do not re-list every folder.
+    type Cache = std::collections::HashMap<(std::path::PathBuf, String), (Option<u64>, std::time::Instant)>;
+    static FOUND: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    const MISS_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+    let key = (projects.to_path_buf(), session.to_string());
+    if let Some((t, at)) = FOUND.lock().ok().and_then(|f| f.as_ref().and_then(|m| m.get(&key).copied())) {
+        if t.is_some() || at.elapsed() < MISS_RETRY {
+            return t;
         }
     }
-    None
+    let name = format!("{session}.jsonl");
+    let mut found = None;
+    if let Ok(rd) = std::fs::read_dir(projects) {
+        for e in rd.flatten() {
+            if let Ok(m) = std::fs::metadata(e.path().join(&name)) {
+                // No creation time on this filesystem: cache 0 rather than rescanning forever.
+                found = Some(m.created().ok().and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
+                break;
+            }
+        }
+    }
+    if let Ok(mut f) = FOUND.lock() {
+        f.get_or_insert_with(Default::default).insert(key, (found, std::time::Instant::now()));
+    }
+    found
+}
+
+/// Idle long enough to say a worker went quiet, and not so long that it is simply over.
+pub fn looks_quiet(last_turn: u64, now: u64) -> bool {
+    let idle = now.saturating_sub(last_turn);
+    idle > QUIET_AFTER_SECS && idle <= QUIET_GIVE_UP_SECS
+}
+
+/// When a session's transcript was last written (unix seconds): one file's time, nothing is read.
+pub fn transcript_modified(projects: &std::path::Path, session: &str) -> Option<u64> {
+    if session.is_empty() || session.contains(['/', '\\', '.']) {
+        return None;
+    }
+    let name = format!("{session}.jsonl");
+    let found = std::fs::read_dir(projects).ok()?.flatten().find_map(|e| std::fs::metadata(e.path().join(&name)).ok())?;
+    found.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 /// The id in a title like "card 126: tray alarm" (letters, digits, `.`, `_`, `-`; 16 at most).
@@ -1304,6 +1486,21 @@ impl AlarmState {
             .collect()
     }
 
+    /// Handoff reminders are off: record every chat's current level as done, with no card, so
+    /// turning them on later raises nothing for lines crossed meanwhile. True when anything changed.
+    pub fn settle_ctx(&mut self, chats: &[CtxChat]) -> bool {
+        let mut changed = !self.pending.is_empty();
+        self.pending.clear();
+        for c in chats {
+            let level = ctx_level(c.context);
+            if level > self.ctx.get(&c.key).copied().unwrap_or(0) {
+                self.ctx.insert(c.key.clone(), level);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Call once the card was shown: this level (and the one below) is done for the chat.
     pub fn mark_ctx(&mut self, key: &str, level: u8) {
         let e = self.ctx.entry(key.to_string()).or_insert(0);
@@ -1323,10 +1520,7 @@ impl AlarmState {
         workers
             .iter()
             .filter(|w| w.last_turn > 0)
-            .filter(|w| {
-                let idle = now.saturating_sub(w.last_turn);
-                idle > QUIET_AFTER_SECS && idle <= QUIET_GIVE_UP_SECS
-            })
+            .filter(|w| looks_quiet(w.last_turn, now))
             .filter(|w| !self.quiet.contains(&w.key))
             .filter(|w| {
                 let since = if w.started > 0 { w.started } else { w.last_turn.saturating_sub(WORKER_SPAN_SECS) };
@@ -1345,7 +1539,13 @@ impl AlarmState {
     fn trim(&mut self) {
         const MAX: usize = 4000;
         if self.ctx.len() > MAX {
-            self.ctx.clear();
+            // Drop only the excess, lowest levels first: clearing all would raise every
+            // running chat's context card again.
+            let mut by_level: Vec<(u8, String)> = self.ctx.iter().map(|(k, v)| (*v, k.clone())).collect();
+            by_level.sort();
+            for (_, k) in by_level.into_iter().take(self.ctx.len() - MAX) {
+                self.ctx.remove(&k);
+            }
         }
         if self.pending.len() > MAX {
             self.pending.clear();
@@ -1434,6 +1634,21 @@ pub fn gate_alarm(account: &str, chat: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_keeps_its_height_on_the_monitor_it_was_sized_for() {
+        assert_eq!(rescale(168, 1.0, 1.0), 168, "sized for a 100% monitor, whatever the primary's scale");
+        assert_eq!(rescale(168, 1.0, 1.5), 252);
+        assert_eq!(rescale(252, 1.5, 1.0), 168);
+        assert_eq!(rescale(168, 0.0, 1.5), 168);
+    }
+
+    #[test]
+    fn the_place_the_tray_gives_is_used_while_its_settings_are_held() {
+        set_position("X", Some(0), "top_left");
+        assert_eq!(position(), ("X".to_string(), Some(0), "top_left".to_string()));
+        set_position("", None, "bottom_right");
+    }
 
     fn titles() -> Vec<String> {
         CARDS.with(|c| c.borrow().iter().map(|k| k.title.clone()).collect())
@@ -1705,6 +1920,36 @@ Ship it?", None, action(), 30);
         // No leftover temp files from the .tray write.
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_recipient_file_that_appears_after_the_first_look_is_read_from_the_start() {
+        let d = inbox_dir("late-file");
+        post_line(&d, "old", "1", "blocked", "history", NOW);
+        let mut w = InboxWatch::default();
+        let f = w.poll(&d, NOW);
+        assert!(f.raise.is_empty(), "files there at the first look are history");
+        post_line(&d, "newcomer", "9", "blocked", "need help", NOW);
+        let f = w.poll(&d, NOW + 1);
+        assert_eq!(f.raise.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["need help"]);
+        assert_eq!(f.fresh, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trimming_alarm_state_keeps_most_entries() {
+        let mut s = AlarmState::default();
+        for i in 0..4100 {
+            s.mark_ctx(&format!("chat{i}"), if i < 50 { 1 } else { 2 });
+        }
+        s.mark_ctx("keep", 2);
+        let dir = std::env::temp_dir().join(format!("hive-alarm-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.save_to(&dir.join("a.json")).unwrap();
+        assert_eq!(s.ctx.len(), 4000, "only the excess goes");
+        assert!(!s.ctx.contains_key("chat0"), "lowest levels go first");
+        assert_eq!(s.ctx.get("keep"), Some(&2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2001,6 +2246,17 @@ mod alarm_tests {
     }
 
     #[test]
+    fn transcript_miss_is_cached() {
+        let dir = std::env::temp_dir().join(format!("hive-miss-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj-a")).unwrap();
+        assert_eq!(transcript_created(&dir, "late-1"), None);
+        std::fs::write(dir.join("proj-a").join("late-1.jsonl"), "{}").unwrap();
+        assert_eq!(transcript_created(&dir, "late-1"), None, "a miss is remembered, not rescanned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn alarm_cards_keep_their_own_slot() {
         assert!(is_alarm_kind("context") && is_alarm_kind("quiet"));
         for k in ["stop", "notify", "ask", "inbox", ""] {
@@ -2025,5 +2281,97 @@ mod alarm_tests {
         assert_eq!(s.quiet_due(&ws, &posts, now), vec!["local_3".to_string()]);
         assert!(read_posts(&dir.join("nope")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_long_turn_is_seen_by_its_transcript_time() {
+        let now = crate::time::now();
+        assert!(!looks_quiet(now - QUIET_AFTER_SECS, now));
+        assert!(looks_quiet(now - QUIET_AFTER_SECS - 1, now));
+        assert!(!looks_quiet(now - QUIET_GIVE_UP_SECS - 1, now));
+        let dir = std::env::temp_dir().join(format!("hive-192-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        std::fs::write(dir.join("proj").join("abc.jsonl"), "{}").unwrap();
+        let at = transcript_modified(&dir, "abc").unwrap();
+        assert!(at + 60 >= now && !looks_quiet(at, now));
+        assert_eq!(transcript_modified(&dir, "nope"), None);
+        assert_eq!(transcript_modified(&dir, "../proj/abc"), None);
+        assert_eq!(transcript_modified(&dir, ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- card 187: permission cards and the handoff switch ---------------------------------
+
+    #[test]
+    fn settling_while_reminders_are_off_leaves_no_burst_when_turned_on() {
+        let chat = |k: &str, context: u64| CtxChat { key: k.into(), context, last: 1000 };
+        let chats = vec![chat("a", 260_000), chat("b", 310_000), chat("c", 360_000)];
+        let mut s = AlarmState::default();
+        // On: all three are due.
+        assert_eq!(s.context_due(&chats, 1000).len(), 3);
+        // Off for a while: nothing is raised, and what crossed is recorded.
+        assert!(s.settle_ctx(&chats));
+        assert!(!s.settle_ctx(&chats));
+        // On again: nothing is due for them, but a new crossing still fires.
+        assert!(s.context_due(&chats, 1000).is_empty());
+        let mut later = chats.clone();
+        later.push(chat("d", 310_000));
+        assert_eq!(s.context_due(&later, 1000), vec![("d".to_string(), ctx_level(310_000))]);
+    }
+
+    #[test]
+    fn permission_pulse_runs_one_hertz_only_while_blinking() {
+        // The phase flips every 500 ms: one full pulse a second, never above 2 Hz.
+        assert!(pulse_bright(0) && pulse_bright(499) && !pulse_bright(500) && !pulse_bright(999) && pulse_bright(1000));
+        // Blink on: it follows the clock. Blink off (or animations off): steady and bright.
+        assert_eq!(pulse_phase(Some(true), 0), Some(true));
+        assert_eq!(pulse_phase(Some(true), 600), Some(false));
+        assert_eq!(pulse_phase(Some(false), 600), Some(true));
+        assert_eq!(pulse_phase(None, 600), None);
+        // The repaint timer exists only for a countdown or a blinking permission card.
+        assert!(needs_timer(0, Some(true)));
+        assert!(!needs_timer(0, Some(false)));
+        assert!(!needs_timer(0, None));
+        assert!(needs_timer(30, None));
+    }
+
+    #[test]
+    fn a_waiting_card_that_asks_permission_is_taken_out_and_keeps_its_count() {
+        let mk = |chat: &str, kind: &str, perm| {
+            let mut q = Queued::new("t", "x", None, Action::Chat("Team".into(), chat.into(), "n".into()), 30);
+            (q.chat, q.kind, q.perm) = (chat_key("Team", chat), kind.into(), perm);
+            q
+        };
+        let mut w = vec![mk("a", "stop", None), mk("b", "context", None), mk("b", "ask", None)];
+        let mut ask = mk("b", "notify", Some(true));
+        ask.text = "may I".into();
+        let key = ask.chat.clone().unwrap();
+        let mut got = take_waiting(&mut w, &key, &ask.kind).unwrap();
+        got.update(&ask);
+        assert_eq!((got.count, got.perm, got.text.as_str()), (2, Some(true), "may I"));
+        assert_eq!(w.iter().map(|q| q.kind.as_str()).collect::<Vec<_>>(), ["stop", "context"], "its alarm card stays");
+        assert!(take_waiting(&mut w, &key, "notify").is_none());
+        // The chat ran on: only its permission request leaves the list. The blink setting reaches waiting ones.
+        WAITING.with(|l| l.borrow_mut().extend([mk("a", "stop", None), mk("b", "notify", Some(true))]));
+        set_blink(false);
+        assert_eq!(WAITING.with(|l| l.borrow().iter().map(|q| q.perm).collect::<Vec<_>>()), [None, Some(false)]);
+        WAITING.with(|l| l.borrow_mut().clear());
+    }
+
+    #[test]
+    fn permission_card_has_no_timeout_and_is_never_put_back_first() {
+        // (summary, permission, at_ms): the permission card is oldest but is skipped.
+        let rows = [(false, true, 1), (false, false, 2), (false, false, 3)];
+        assert_eq!(evict_index(&rows), Some(1));
+        // Only permission requests left: the oldest waits, so five of them never run off the screen.
+        assert_eq!(evict_index(&[(false, true, 1), (false, true, 2)]), Some(0));
+        assert_eq!(evict_index(&[(false, true, 1), (false, true, 2), (false, false, 3)]), Some(2));
+        assert_eq!(evict_index(&[(true, false, 0), (false, true, 5)]), None);
+        assert_eq!(evict_index(&[(true, false, 0), (false, false, 5)]), None);
+        // A permission request waiting comes back before newer ordinary ones.
+        assert_eq!(next_waiting(&[false, true, false]), Some(1));
+        assert_eq!(next_waiting(&[false, false]), Some(1));
+        assert_eq!(next_waiting(&[]), None);
+        // show_chat_perm forces stay 0 (the timer and countdown never apply).
+        assert!(!needs_timer(0, Some(false)));
     }
 }

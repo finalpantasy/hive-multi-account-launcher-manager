@@ -69,6 +69,16 @@ fn queue_empty() -> bool {
 }
 
 fn worker() {
+    // A panic must not leave WORKER set: every later account open would queue and never run.
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                WORKER.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    let _release = Release;
     let mut last: Option<Config> = None;
     let mut opened_any = false;
     loop {
@@ -83,6 +93,7 @@ fn worker() {
                     log(&format!("{} {}", if was_open { "showed" } else { "opened" }, a.name));
                     if !was_open {
                         crate::tags::expect_window(&a.name);
+                        check_landed(&cfg, &a);
                     }
                 }
                 Err(e) => {
@@ -122,6 +133,47 @@ fn worker() {
         if queue_empty() || WORKER.swap(true, Ordering::SeqCst) {
             break;
         }
+    }
+}
+
+/// A little after opening an account, make sure Claude really opened that account.
+/// With a third-party gateway set up on this PC (Claude-3p), Claude can hand the
+/// launch to its gateway window instead, which then looks like the wrong account.
+fn check_landed(cfg: &Config, a: &Account) {
+    if a.default_profile {
+        return;
+    }
+    let (cfg, a) = (cfg.clone(), a.clone());
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            sleep(Duration::from_secs(5));
+            if claude::is_running(&cfg, &a) {
+                return; // its own folder is in use: it landed
+            }
+            let procs = crate::procs::list();
+            if let Some((_, real)) = crate::procs::redirected(&cfg, &procs).into_iter().find(|(n, _)| *n == a.name) {
+                log(&format!("{} was opened but Claude runs it from {real}", a.name));
+                note(format!("Claude didn't open {}", a.name), wrong_window_text(&a.name, &real));
+                return;
+            }
+        }
+        // Not running and not redirected: Claude passed the launch to a window that
+        // was already open, which can be its gateway window.
+        if !claude::is_running(&cfg, &a) {
+            log(&format!("{} was opened but its folder is not in use after 20 s", a.name));
+            note(
+                format!("Claude didn't open {}", a.name),
+                format!("Claude passed it to a window that was already open. Quit any Claude window that isn't one of your accounts, then open {} again.", a.name),
+            );
+        }
+    });
+}
+
+fn wrong_window_text(name: &str, real: &str) -> String {
+    if real.to_ascii_lowercase().trim_end_matches('\\').ends_with("-3p") {
+        format!("Claude opened its third-party gateway window instead (folder {real}). Quit that window from its File menu, then open {name} again.")
+    } else {
+        format!("Claude opened a window from {real} instead. Quit that window from its File menu, then open {name} again.")
     }
 }
 

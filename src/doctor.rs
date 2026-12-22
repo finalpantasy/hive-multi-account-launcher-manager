@@ -50,7 +50,7 @@ pub fn problems(cfg: &Config) -> Vec<String> {
         };
         if let Some(u) = claude::usage(cfg, a, org.as_deref()) {
             let age = crate::time::now().saturating_sub(u.as_of);
-            if age > crate::time::DAY {
+            if stale_usage(age, || claude::open_for(cfg, a)) {
                 out.push(format!(
                     "{}'s usage numbers are {} old: Claude paused its usage check. Close {} and open it from this app to start it again.",
                     a.name,
@@ -67,6 +67,11 @@ pub fn problems(cfg: &Config) -> Vec<String> {
     }
     if !cfg.chrome_account.is_empty() && cfg.find(&cfg.chrome_account).is_none() {
         out.push(format!("Claude in Chrome is set to hand back to \"{}\", which isn't in the list.", cfg.chrome_account));
+    }
+    for (name, real) in crate::procs::redirected(cfg, &crate::procs::list()) {
+        out.push(format!(
+            "The window opened for {name} runs from {real}, not {name}'s folder, so it is not {name}. Quit it from its File menu, then open {name} again."
+        ));
     }
     out
 }
@@ -151,6 +156,7 @@ pub fn codex_report(cfg: &Config) -> Vec<String> {
         None => ("not found (open Codex once first)".to_string(), false),
         Some(crate::codex::NotifyStatus::Ok) => (format!("notify points at this Hive ({me})"), false),
         Some(crate::codex::NotifyStatus::Old(p)) => (format!("notify names an old exe ({p}); this one is {me}"), true),
+        Some(crate::codex::NotifyStatus::Nested(n)) => (format!("notify runs {n} programs nested in each other, so one turn alerts more than once"), true),
         Some(crate::codex::NotifyStatus::Missing) => ("notify does not call Hive, so Codex turns give no alerts".to_string(), true),
         Some(crate::codex::NotifyStatus::Unreadable) => ("notify is written in a form Hive won't edit; change it by hand".to_string(), false),
     };
@@ -194,7 +200,20 @@ pub fn codex_report(cfg: &Config) -> Vec<String> {
 
 /// `Hive.exe --doctor [--fix-codex]`.
 pub fn cli(args: &[String], cfg: &Config) -> bool {
+    let found = problems(cfg);
+    if found.is_empty() {
+        println!("Accounts:          no problems found");
+    }
+    for l in found {
+        println!("Accounts:          {l}");
+    }
     for l in codex_report(cfg) {
+        println!("{l}");
+    }
+    for l in crate::antigravity::doctor_report(cfg) {
+        println!("{l}");
+    }
+    for l in crate::kimi::doctor_report(cfg) {
         println!("{l}");
     }
     if args.iter().any(|a| a.eq_ignore_ascii_case("--fix-codex")) {
@@ -222,9 +241,24 @@ fn oldest_stamp(text: &str) -> Option<&str> {
     })
 }
 
+/// Old numbers are worth a word only for a window open long enough to have saved new ones (Claude
+/// saves about every 15 minutes): a closed account's usage simply stops.
+fn stale_usage(age: u64, open_for: impl FnOnce() -> Option<u64>) -> bool {
+    age > crate::time::DAY && open_for().is_some_and(|s| s > 2 * 3600)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_account_has_no_stale_usage_to_report() {
+        let day = crate::time::DAY;
+        assert!(!stale_usage(2 * day, || None));
+        assert!(!stale_usage(2 * day, || Some(60)), "just opened: no new numbers yet");
+        assert!(stale_usage(2 * day, || Some(day)));
+        assert!(!stale_usage(3600, || Some(day)));
+    }
 
     #[test]
     fn no_card_lines_are_counted_with_top_reasons() {

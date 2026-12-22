@@ -13,21 +13,31 @@
 //!   Hive.exe           --inbox post|read|hook   worker inbox file
 //!   Hive.exe           --hook-entry    print the hooks to add to Claude Code's settings.json
 //!   Hive.exe           --status        print each account's state
+//!   Hive.exe           --idle [hours]  list Code chats idle that long, with the memory each holds (read only)
 
 #![windows_subsystem = "windows"]
 
 /// The app's name everywhere it is shown. One place to change it.
 pub const APP_NAME: &str = "Hive";
 
+mod bridge;
+mod antigravity;
 mod card;
 mod chatmove;
 mod claude;
 mod codex;
 mod config;
+mod context;
 mod demo;
 mod doctor;
 mod events;
+mod fsutil;
+mod hooks;
+mod idle;
+mod ioprof;
+mod leak;
 mod inbox;
+mod kimi;
 mod launcher;
 mod layout;
 mod memory;
@@ -39,12 +49,14 @@ mod sound;
 mod stats;
 mod time;
 mod trim;
+mod usage_proof;
 mod tags;
 mod taskbar;
 mod tray;
 mod ui;
 mod watch;
 mod win;
+mod private_workspace;
 
 use std::path::PathBuf;
 
@@ -115,6 +127,15 @@ pub fn log(msg: &str) {
     }
 }
 
+/// A panic ends Hive at once (panic = "abort") and nobody sees stderr: say where in hive.log first.
+fn log_panics() {
+    let old = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log(&format!("crash: {}", info.to_string().replace('\n', " ")));
+        old(info);
+    }));
+}
+
 fn console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
@@ -167,8 +188,8 @@ fn cli_status() {
     println!(
         "Drive wait:        {} ({}: {})",
         if drive.enabled { "on" } else { "off" },
-        drive.path,
-        if claude::drive_ready(&drive.path) { "ready" } else { "not ready" }
+        drive.resolved_path(),
+        if claude::drive_ready(&drive.resolved_path()) { "ready" } else { "not ready" }
     );
     println!("Start with Windows: {}", if tray::startup_enabled() { "on" } else { "off" });
     println!("Settings:          {}", config_path().display());
@@ -237,6 +258,7 @@ fn cli_quit(names: &[String]) {
 fn cli_layout(save: bool, only: &[String]) {
     console();
     let Some(mut cfg) = load() else { return };
+    let base = cfg.snapshot();
     let only = only.join(" ");
     let only = (!only.is_empty()).then_some(only);
     if save {
@@ -251,7 +273,7 @@ fn cli_layout(save: bool, only: &[String]) {
         }
         cfg.layout.slots.extend(lay.slots);
         cfg.layout.saved_at = lay.saved_at;
-        match cfg.save(&config_path()) {
+        match cfg.save_over(&config_path(), &base) {
             Ok(()) => println!("Saved: {}.{}", saved.join(", "), if left_out.is_empty() { String::new() } else { format!(" Left out (hidden or minimized): {}.", left_out.join(", ")) }),
             Err(e) => println!("Couldn't save: {e}"),
         }
@@ -277,10 +299,71 @@ fn keep_std_handles_private() {
     }
 }
 
+/// Cold-search phases (card 175): `Hive.exe --bench search` times each step of the chat index
+/// in this process, writing nothing. Needs hive.json and hive-chats.json next to the exe.
+fn bench_search() {
+    console();
+    let Some(cfg) = load() else { return };
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let file = data_file("hive-chats.json");
+    let t = std::time::Instant::now();
+    let mut cache = claude::ChatCache::load(&file);
+    println!("cache load            {:>9.1} ms", ms(t));
+    let t = std::time::Instant::now();
+    let mut files = 0;
+    for a in &cfg.accounts {
+        let t1 = std::time::Instant::now();
+        let n = claude::chat_files(&cfg, a).len();
+        files += n;
+        println!("  walk {:<18} {:>9.1} ms ({n} files)", a.name, ms(t1));
+    }
+    println!("walk all              {:>9.1} ms ({files} files)", ms(t));
+    let t = std::time::Instant::now();
+    let n: usize = cfg.accounts.iter().map(|a| claude::chats_cached(&cfg, a, &mut cache).len()).sum();
+    println!("index with cache      {:>9.1} ms ({n} chats, changed={})", ms(t), cache.changed);
+    let t = std::time::Instant::now();
+    let mut empty = claude::ChatCache::default();
+    let n: usize = cfg.accounts.iter().map(|a| claude::chats_cached(&cfg, a, &mut empty).len()).sum();
+    println!("index no cache        {:>9.1} ms ({n} chats)", ms(t));
+}
+
+/// `Hive.exe --bench search-dump`: the chat index as search sees it (same order as the tray),
+/// then the first 20 hits of 10 fixed queries. Read-only; for before/after diffs.
+fn bench_search_dump() {
+    console();
+    let Some(cfg) = load() else { return };
+    let mut cache = claude::ChatCache::load(&data_file("hive-chats.json"));
+    let mut all: Vec<(String, claude::Chat)> = Vec::new();
+    for a in &cfg.accounts {
+        all.extend(claude::chats_cached(&cfg, a, &mut cache).into_iter().map(|c| (a.name.clone(), c)));
+    }
+    all.sort_by(|a, b| b.1.last.cmp(&a.1.last));
+    println!("index {}", all.len());
+    for (a, c) in &all {
+        println!("{a}|{}|{}|{}|{}|{}", c.id, c.last, c.archived, c.cli, c.title);
+    }
+    for q in ["hive", "card", "search", "ads", "team", "fix bug", "work", "blender", "notes", "report"] {
+        println!("== {q}");
+        let words: Vec<&str> = q.split_whitespace().collect();
+        for (a, c) in all.iter().filter(|(a, c)| words.iter().all(|w| c.title.to_lowercase().contains(w) || a.to_lowercase().contains(w))).take(20) {
+            println!("{a}|{}|{}", c.id, c.title);
+        }
+    }
+}
+
 /// Time each piece of work the flyout does when it opens (for tuning; not in --help).
 fn bench() {
     console();
     let Some(cfg) = load() else { return };
+    if std::env::args().nth(2).as_deref() == Some("search-dump") {
+        return bench_search_dump();
+    }
+    if std::env::args().nth(2).as_deref() == Some("search") {
+        return bench_search();
+    }
+    if std::env::args().nth(2).as_deref() == Some("ticks") {
+        return bench_ticks(&cfg);
+    }
     let time = |label: &str, f: &mut dyn FnMut() -> usize| {
         let mut runs = Vec::new();
         let mut n = 0;
@@ -319,6 +402,86 @@ fn bench() {
         n
     });
     time("setup check", &mut || doctor::problems(&cfg).len());
+    bench_ticks(&cfg);
+}
+
+/// What the tray's idle timers cost per call (card 149): `Hive.exe --bench ticks` runs only these.
+fn bench_ticks(cfg: &config::Config) {
+    let cfg = cfg.clone();
+    let time = |label: &str, f: &mut dyn FnMut() -> usize| {
+        let mut runs = Vec::new();
+        let mut n = 0;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            n = f();
+            runs.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("{label:<28} {:>8.1} {:>8.1} {:>8.1} ms   ({n})", runs[0], runs[1], runs[2]);
+    };
+    // Idle timer bodies (card 149): each averaged over 20 calls, ms per call.
+    let avg = |label: &str, f: &mut dyn FnMut() -> usize| {
+        let _ = f();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..20 {
+            n = f();
+        }
+        println!("{label:<28} {:>8.2} ms/call   ({n})", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
+    };
+    avg("tick: antigravity sig", &mut || antigravity::signature() as usize & 1);
+    avg("tick: kimi sig", &mut || kimi::signature() as usize & 1);
+    avg("tick: idle_secs", &mut || win::idle_secs() as usize & 1);
+    avg("tick: leak sample", &mut || leak::sample(std::time::Duration::from_secs(600)).map_or(0, |s| s.procs.len()));
+    avg("tick: muted chats focus", &mut || {
+        let m = card::muted_chats();
+        for (account, chat, _) in &m {
+            if let Some(acc) = cfg.find(account) {
+                let _ = claude::focused_at(&cfg, acc, chat);
+            }
+        }
+        m.len()
+    });
+    avg("tick: one focused_at", &mut || {
+        let a = &cfg.accounts[0];
+        let id = claude::chats(&cfg, a).first().map(|c| c.id.clone()).unwrap_or_default();
+        claude::focused_at(&cfg, a, &id).map_or(0, |v| v as usize & 1)
+    });
+    {
+        let mut chats = Vec::new();
+        for run in 1..=4 {
+            let t = std::time::Instant::now();
+            chats = antigravity::all_chats(&cfg);
+            println!("{:<28} {:>8.1} ms   ({} chats, {} non-sub)", format!("agy all_chats run {run}"), t.elapsed().as_secs_f64() * 1000.0, chats.len(), chats.iter().filter(|c| !c.sub).count());
+        }
+        let mut w = antigravity::Watch::default();
+        let t = std::time::Instant::now();
+        w.update(time::now_ms(), &chats);
+        println!("{:<28} {:>8.1} ms", "agy watch.update #1", t.elapsed().as_secs_f64() * 1000.0);
+        let t = std::time::Instant::now();
+        w.update(time::now_ms(), &chats);
+        println!("{:<28} {:>8.1} ms", "agy watch.update #2", t.elapsed().as_secs_f64() * 1000.0);
+        let kchats = kimi::all_chats(&cfg, 1, false);
+        let mut k = kimi::Watch::default();
+        let t = std::time::Instant::now();
+        k.update(time::now_ms(), &kchats);
+        k.update(time::now_ms(), &kchats);
+        println!("{:<28} {:>8.1} ms for 2   ({} chats)", "kimi watch.update", t.elapsed().as_secs_f64() * 1000.0, kchats.len());
+    }
+    time("alarm scan (2-min thread)", &mut || tray::bench_scan_alarms(&cfg));
+    avg("tick: tray_slot per account", &mut || procs::main_pids(&cfg, &procs::list()).values().filter_map(|&pid| taskbar::tray_slot(pid)).count());
+    avg("tick: usage_samples x acc", &mut || cfg.accounts.iter().map(|a| claude::usage_samples(&cfg, a, None).len()).sum());
+    avg("tick: usage+samples+limits", &mut || {
+        let mut inputs = Vec::new();
+        for a in &cfg.accounts {
+            let org = match claude::org(&cfg, a) { claude::Org::Id(id) => Some(id), claude::Org::SignedOut => continue, claude::Org::Unknown => None };
+            let Some(u) = claude::usage(&cfg, a, org.as_deref()) else { continue };
+            inputs.push(stats::LimitInput { account: a.name.clone(), samples: claude::usage_samples(&cfg, a, org.as_deref()), five_reset: u.five_reset, week_reset: u.week_reset.map(|w| w.0) });
+        }
+        let t = std::time::Instant::now();
+        stats::record_and_log(&exe_dir(), &inputs, time::now(), &|_m: &str| {});
+        println!("    (record_and_log alone: {:.1} ms, {} samples)", t.elapsed().as_secs_f64() * 1000.0, inputs.iter().map(|i| i.samples.len()).sum::<usize>());
+        inputs.len()
+    });
 }
 
 fn cli_move_chats(args: &[String]) {
@@ -346,10 +509,20 @@ fn cli_move_chats(args: &[String]) {
 
 fn main() {
     keep_std_handles_private();
+    log_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first().map(|s| s.to_ascii_lowercase());
     match first.as_deref() {
+        Some("--bridge") => bridge::cli(&args[1..]),
         Some("--status") => cli_status(),
+        Some("--context") => context::cli(&args[1..]),
+        Some("--idle") => idle::cli(&args[1..]),
+        Some("--ioprofile") => {
+            console();
+            if let Some(cfg) = load() {
+                ioprof::cli(&args[1..], &cfg);
+            }
+        }
         Some("--doctor") => {
             console();
             if let Some(cfg) = load() {
@@ -364,6 +537,27 @@ fn main() {
                 console();
                 println!("{} isn't running. Start it first, then run --dashboard again.", APP_NAME);
             }
+        }
+        // Print the "Is it used?" numbers; first scan, then a repeat scan, both timed.
+        // --utc counts UTC days, --cold ignores the saved index.
+        Some("--usage-proof") => {
+            console();
+            let utc = args.iter().any(|a| a == "--utc");
+            let cold = args.iter().any(|a| a == "--cold");
+            let file = if cold { std::env::temp_dir().join("hive-usage-proof-cold.json") } else { data_file("hive-usage-proof.json") };
+            if cold {
+                let _ = std::fs::remove_file(&file);
+            }
+            let mut idx = usage_proof::Index::load(&file);
+            let roots = usage_proof::default_roots();
+            let now = time::now();
+            let first = usage_proof::refresh(&mut idx, &roots, now);
+            println!("first scan: {} ms, {} files read of {}, {} MB", first.ms, first.read, first.files, first.bytes >> 20);
+            let again = usage_proof::refresh(&mut idx, &roots, now);
+            println!("repeat scan: {} ms, {} files read", again.ms, again.read);
+            idx.save(&file);
+            let at = args.iter().position(|a| a == "--day").and_then(|i| args.get(i + 1)).and_then(|d| usage_proof::day_end(d)).unwrap_or(now);
+            print!("{}", usage_proof::print_report(&usage_proof::summarize(&idx, &first, at, utc)));
         }
         Some("--bench") => bench(),
         // Draw the Settings tabs off screen at 100% and 150% (for layout checks).
@@ -397,18 +591,42 @@ fn main() {
         Some("--event") => events::cli(&args[1..]),
         // The shared memory vault: the start-of-chat hook, and its upkeep.
         Some("--memory") => memory::cli(&args[1..]),
+        Some("--open-private-workspace") => {
+            console();
+            let result = if args.get(1).map(String::as_str) == Some("--check") {
+                private_workspace::configured().map(|_| ()).ok_or_else(|| "The private Codex workspace is unavailable or not configured.".to_string())
+            } else if args.len() == 1 {
+                private_workspace::open()
+            } else {
+                Err("Usage: --open-private-workspace [--check]".into())
+            };
+            match result {
+                Ok(()) => println!("Private Codex workspace ready."),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         // The worker inbox: post, read and hook (see inbox.rs).
         Some("--inbox") => inbox::cli(&args[1..]),
         // The shared job queue (see queue.rs).
         Some("--queue") => queue::cli(&args[1..]),
         // PostToolUse hook that shortens big Bash, PowerShell and MCP output (see trim.rs).
         Some("--trim-hook") => trim::cli(),
+        // Claude Code hooks ported from Python: context guard, quiet tests, image guard (see hooks.rs).
+        Some("--hook") => hooks::cli(&args[1..]),
+        // One-process hooks (card 171): context-guard + trim, memory prompt + context-guard.
+        Some("--post-tool") => hooks::cli(&["post-tool".to_string()]),
+        Some("--prompt-hook") => hooks::cli(&["prompt-hook".to_string()]),
+        Some("--leak-check") => leak::cli(&args[1..]),
         Some("--hook-entry") => {
             console();
             println!("{}", events::hook_entry());
         }
         Some("--save-layout") => cli_layout(true, &args[1..]),
         Some("--restore-layout") => cli_layout(false, &args[1..]),
+        Some("--tray-quiet") => tray::run(tray::Start::Quiet),
         Some("--startup") => tray::run(tray::Start::Startup),
         Some("--add-account") => tray::run(tray::Start::AddDialog),
         // Sample accounts and chats instead of real ones, for screenshots.
@@ -419,8 +637,55 @@ fn main() {
         }
         Some("--help") | Some("-h") | Some("/?") => {
             console();
-            println!("Hive [--startup | --add-account | --open <name> | --open-all | --status]");
+            println!("Hive [--bridge help | --startup | --add-account | --open <name> | --open-all | --status]");
         }
-        _ => tray::run(tray::Start::Normal),
+        None => tray::run(tray::Start::Normal),
+        Some(_) => {
+            console();
+            eprintln!("{}", unknown_command_line(&args[0]));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// True when the first argument (already lowercased) may start or show the tray.
+/// Everything else that is not a known command is an error, never a tray start.
+#[allow(dead_code)]
+fn starts_tray(first: Option<&str>) -> bool {
+    matches!(first, None | Some("--tray-quiet") | Some("--startup") | Some("--add-account") | Some("--demo"))
+}
+
+fn unknown_command_line(arg: &str) -> String {
+    format!("Hive: unknown command \"{arg}\"; run Hive.exe --help")
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn tray_starts_only_for_known_cases() {
+        for a in [None, Some("--tray-quiet"), Some("--startup"), Some("--add-account"), Some("--demo")] {
+            assert!(starts_tray(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_typos_do_not_start_tray() {
+        for a in ["--no-such-flag", "--hok", "--startu", "hook", "", "--hook-x"] {
+            assert!(!starts_tray(Some(a)), "{a}");
+        }
+    }
+
+    #[test]
+    fn known_commands_are_not_tray_starts() {
+        for a in ["--bridge", "--hook", "--event", "--memory", "--inbox", "--queue", "--trim-hook", "--post-tool", "--prompt-hook", "--leak-check", "--render", "--usage-proof", "--help"] {
+            assert!(!starts_tray(Some(a)), "{a}");
+        }
+    }
+
+    #[test]
+    fn error_line_format() {
+        assert_eq!(unknown_command_line("--x"), "Hive: unknown command \"--x\"; run Hive.exe --help");
     }
 }

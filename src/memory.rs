@@ -7,25 +7,23 @@
 //!   chat sees what exists and opens only the notes it needs.
 //! - Chats write the notes themselves, one fact per file with a `description:` line;
 //!   the indexes are rebuilt here from those lines, so they never drift or overflow.
-//! - `harvest` (the tray, every 30 minutes) appends free history to per-project
-//!   digests: what Claude Desktop already says about each chat (its status summary),
-//!   the pending work in Claude's own summaries of long chats, the last reply of each
-//!   Codex thread, and new handoff files. Then it commits the vault to git once a day.
-//! - `search <words>` gives a chat the 10 best matching lines instead of a grep, with
-//!   the one-line descriptions of a few notes each hit links to (`[[name]]`).
+//! - `commit` (the tray) saves the vault to its local git history once a day. Nothing is
+//!   written for the chats: the digests an older Hive wrote stay, but no new ones are made.
+//! - `search <words>` gives a chat the few best notes instead of a grep, with the one-line
+//!   descriptions of a few notes each hit links to (`[[name]]`). Digests, the archive and
+//!   notes in a `cold` folder are left out unless `--all` asks for them.
 //! - `links <note>` lists what a note links to and what links to it; `check [days]`
 //!   reports old notes, broken links, missing paths and likely duplicates (changes nothing).
 //! - `prompt` (each prompt, Claude and Codex) adds one line, at most three times in a
 //!   chat, when the chat grows long: save what a future chat needs before compaction.
 //!
-//! Every output has a hard size cap, and the vault, each digest file and each harvest's
-//! reading have limits, so nothing here can run away with tokens or disk.
+//! Every output has a hard size cap, and so has the vault, so nothing here can run away with
+//! tokens or disk.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
 
 /// Lines of a project's index shown at the start of a chat (and kept in its INDEX.md).
 const INDEX_LINES: usize = 20;
@@ -33,26 +31,23 @@ const INDEX_LINES: usize = 20;
 const SHARED_LINES: usize = 15;
 /// The whole start-of-chat text stays under this (about 1,000 tokens).
 const START_BYTES: usize = 4000;
+const CUT_SHORT: &str = "\n(index cut short)\n";
 /// To-do list names shown at the start of a chat (the most recently changed).
 const WORKING_NAMES: usize = 5;
-/// Characters of a note's description in the index.
-const DESC_CHARS: usize = 100;
-/// History older than this is not harvested on the first run.
-const BACKFILL_DAYS: u64 = 30;
-const LINE_CHARS: usize = 200;
+/// Characters of one note's index line, its name and date included.
+const INDEX_LINE: usize = 109;
 /// Notes older than this are marked in the index as worth checking before use.
 const STALE_DAYS: u64 = 90;
 /// Hard limits, so a fault can never fill the disk or a chat's context.
-const DIGEST_FILE_CAP: u64 = 512 * 1024;
 const VAULT_CAP: u64 = 300 * 1024 * 1024;
-/// Transcript bytes one harvest may read; the rest waits for the next one.
-const READ_BUDGET: u64 = 256 * 1024 * 1024;
-const SEARCH_LINES: usize = 10;
+/// Results of a search, and of one with `--all`.
+const SEARCH_LINES: usize = 5;
+const SEARCH_LINES_ALL: usize = 10;
 const CHAT_LINES: usize = 2;
 const SEARCH_BYTES: usize = 3000;
 /// Linked notes shown under one search hit, and under all of them together.
 const HIT_LINKS: usize = 3;
-const SEARCH_LINKS: usize = 5;
+const SEARCH_LINKS: usize = 3;
 const LINK_DESC_CHARS: usize = 70;
 /// `--memory check` lists notes not updated in this many days (unless told otherwise).
 const CHECK_DAYS: u64 = 60;
@@ -62,8 +57,6 @@ const CHECK_LINES: usize = 12;
 const CHECK_WARN: usize = 25;
 /// Transcript sizes at which a long chat is reminded, once each, to save its notes.
 const REMIND_AT: [u64; 3] = [4 << 20, 15 << 20, 40 << 20];
-/// Claude's own summaries of long chats are read back this far on the first run.
-const SUMMARY_BACKFILL_DAYS: u64 = 7;
 
 pub fn vault() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Users\\Public"));
@@ -72,9 +65,6 @@ pub fn vault() -> PathBuf {
     }
     home.join("Documents").join("Hive Memory")
 }
-
-/// What the harvest state keeps for a thread in a private folder, instead of its path.
-const PRIVATE: &str = "private";
 
 /// Private material never goes in or comes out (the same folders claude-mem skipped).
 fn private(p: &str) -> bool {
@@ -103,9 +93,8 @@ fn project_of_at(cwd: &str, depth: u8) -> Option<String> {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let h = home.to_lowercase();
     // A chat's scratchpad: ...\AppData\Local\Temp\claude\<chat's project folder, encoded>\...
-    const TEMP: &str = "\\appdata\\local\\temp\\claude\\";
-    if let Some(i) = lower.find(TEMP) {
-        let enc = lower[i + TEMP.len()..].split('\\').next().unwrap_or("");
+    if let Some((i, len)) = temp_claude(&lower) {
+        let enc = lower[i + len..].split('\\').next().unwrap_or("");
         let from = if depth == 0 { chat_cwd(enc) } else { None };
         return from.and_then(|c| project_of_at(&c, depth + 1)).or_else(|| Some("general".into()));
     }
@@ -113,7 +102,10 @@ fn project_of_at(cwd: &str, depth: u8) -> Option<String> {
     if general.iter().any(|g| lower == *g || lower.starts_with(&format!("{g}\\"))) || (!h.is_empty() && lower == h) {
         return Some("general".into());
     }
-    let mut containers = vec![format!("{h}\\dev"), format!("{h}\\games"), format!("{h}\\.claude\\tools")];
+    // Project containers: \dev on any drive letter (work moves between drives), and any folder
+    // named in HIVE_PROJECT_ROOTS.
+    let mut containers: Vec<String> = ('a'..='z').map(|l| format!("{l}:\\dev")).collect();
+    containers.extend([format!("{h}\\dev"), format!("{h}\\games"), format!("{h}\\.claude\\tools")]);
     if let Ok(extra) = std::env::var("HIVE_PROJECT_ROOTS") {
         containers.extend(extra.split(';').map(|e| e.trim().trim_end_matches(['\\', '/']).to_lowercase().replace('/', "\\")).filter(|e| !e.is_empty()));
     }
@@ -139,6 +131,19 @@ fn project_of_at(cwd: &str, depth: u8) -> Option<String> {
     let slug: String = name.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
     let slug = slug.trim_matches('-').to_string();
     (!slug.is_empty()).then_some(slug)
+}
+
+/// Where a Claude scratchpad root (`<Temp>\claude\`) starts in a lower-cased path, and its length.
+/// Matches the current TEMP folder (it may be relocated, e.g. A:\Temp), the old AppData form,
+/// and any `\temp\claude\` component.
+fn temp_claude(lower: &str) -> Option<(usize, usize)> {
+    let mut pats = vec!["\\appdata\\local\\temp\\claude\\".to_string(), "\\temp\\claude\\".to_string()];
+    let t = std::env::temp_dir().to_string_lossy().to_lowercase().replace('/', "\\");
+    let t = t.trim_end_matches('\\');
+    if !t.is_empty() {
+        pats.push(format!("{t}\\claude\\"));
+    }
+    pats.iter().filter_map(|p| lower.find(p.as_str()).map(|i| (i, p.len()))).min_by_key(|&(i, _)| i)
 }
 
 /// A folder's name, or for a git worktree its repository's name.
@@ -207,27 +212,33 @@ fn note_meta(p: &Path) -> Option<(String, String, String)> {
 
 /// Rebuild a folder's INDEX.md from its notes (newest first, capped). Returns the lines.
 fn rebuild_index(dir: &Path, cap: usize) -> Vec<String> {
-    let mut notes: Vec<(String, String, String)> = std::fs::read_dir(dir)
+    let paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "INDEX.md"))
-        .filter_map(|p| note_meta(&p))
         .collect();
+    // Each note with its file time, which orders the notes of one day.
+    let mut notes: Vec<((String, String, String), Option<std::time::SystemTime>)> =
+        on_threads(&paths, |p| Some((note_meta(p)?, std::fs::metadata(p).and_then(|m| m.modified()).ok()))).into_iter().flatten().collect();
     // Newest first. Pointers to the old claude-mem history stay out of the index: search
     // finds them, and every chat in every project would otherwise pay for the line.
-    notes.retain(|n| !n.0.starts_with("claude-mem-archive"));
-    notes.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    notes.retain(|n| !n.0 .0.starts_with("claude-mem-archive"));
+    // By name alone, a busy day's newest notes could fall under the cap.
+    notes.sort_by(|(a, x), (b, y)| b.2.cmp(&a.2).then(y.cmp(x)).then(a.0.cmp(&b.0)));
     let total = notes.len();
     let stale_before = ymd(crate::time::now().saturating_sub(STALE_DAYS * crate::time::DAY));
     // `[[name]]` is a link in Obsidian and the file name for a chat; the date is month-day.
     let mut lines: Vec<String> = notes
         .iter()
         .take(cap)
-        .map(|(f, d, u)| {
+        .map(|((f, d, u), _)| {
             let old = if u.as_str() < stale_before.as_str() { " (old: verify)" } else { "" };
-            format!("- [[{}]] {}: {}{old}", f.trim_end_matches(".md"), u.get(5..).unwrap_or(u), clip(d, DESC_CHARS))
+            let head = format!("- [[{}]] {}: ", f.trim_end_matches(".md"), u.get(5..).unwrap_or(u));
+            // The name is what opens the note, so the description gives way.
+            let room = INDEX_LINE.saturating_sub(head.chars().count() + old.len());
+            if room < 8 { clip(&head, INDEX_LINE) } else { format!("{head}{}{old}", clip(d, room)) }
         })
         .collect();
     if total > cap {
@@ -252,13 +263,13 @@ fn clip(s: &str, max: usize) -> String {
 
 /// The text for the start of a chat in `cwd`.
 pub fn start_text(cwd: &str) -> String {
-    project_of(cwd).map_or(String::new(), |p| start_for(&p))
+    let hint = crate::bridge::session_hint(cwd);
+    project_of(cwd).map_or(String::new(), |p| start_for(&vault(), &p, START_BYTES.saturating_sub(hint.len())) + &hint)
 }
 
-/// The text for the start of a chat in this project.
-fn start_for(project: &str) -> String {
+/// The text for the start of a chat in this project, at most `cap` bytes.
+fn start_for(v: &Path, project: &str, cap: usize) -> String {
     let project = project.to_string();
-    let v = vault();
     if !v.exists() {
         return String::new();
     }
@@ -286,9 +297,6 @@ fn start_for(project: &str) -> String {
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
         tail.push_str(&format!("To-do lists (working\\{project}\\): {}{more}\n", names.join(", ")));
     }
-    if pdir.join("digest").exists() {
-        tail.push_str(&format!("Past work, by day: projects\\{project}\\digest\\ (search it; do not read it whole).\n"));
-    }
     let mut out = head;
     if lines.is_empty() {
         out.push_str(&format!("No notes for this project yet. Save to projects\\{project}\\<short-name>.md.\n"));
@@ -296,7 +304,7 @@ fn start_for(project: &str) -> String {
         // The shared rules and the pointers always fit; the project's own list gives way
         // (newest notes kept), and the rest is counted for search.
         let title = format!("Notes (projects\\{project}\\, open only what is relevant):\n");
-        let room = START_BYTES.saturating_sub(out.len() + title.len() + tail.len() + 48);
+        let room = cap.saturating_sub(out.len() + title.len() + tail.len() + 48);
         let older_line = |l: &String| l.starts_with("- and ");
         let older: usize = lines.iter().find(|l| older_line(l)).and_then(|l| l.split_whitespace().nth(2)).and_then(|n| n.parse().ok()).unwrap_or(0);
         let notes: Vec<&String> = lines.iter().filter(|l| !older_line(l)).collect();
@@ -316,18 +324,28 @@ fn start_for(project: &str) -> String {
         }
     }
     out.push_str(&tail);
-    if out.len() > START_BYTES {
-        let mut cut = START_BYTES;
+    if out.len() > cap {
+        let mut cut = cap.saturating_sub(CUT_SHORT.len());
         while !out.is_char_boundary(cut) {
             cut -= 1;
         }
         out.truncate(cut);
-        out.push_str("\n(index cut short)\n");
+        out.push_str(CUT_SHORT);
     }
     out
 }
 
-/// `--memory start|harvest|index`.
+/// What `--memory prompt` prints for one UserPromptSubmit event (records the prompt too).
+pub fn prompt_output(input: &serde_json::Value) -> String {
+    let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let first = codex_first_prompt(input);
+    let text = prompt_text(&s("session_id"), &s("transcript_path"));
+    let out = format!("{first}{text}");
+    record_prompt(input, text.len());
+    out
+}
+
+/// `--memory start|prompt|search|links|check|commit|index`.
 pub fn cli(args: &[String]) {
     match args.first().map(String::as_str) {
         Some("start") => {
@@ -347,7 +365,7 @@ pub fn cli(args: &[String]) {
                 .or_else(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().to_string()))
                 .unwrap_or_default();
             let text = start_text(&cwd);
-            print!("{text}");
+            let _ = crate::fsutil::out(&text);
             if let Some(v) = &input {
                 record_start(v, text.len());
                 // The Codex CLI runs this hook; its first prompt must not print the text again.
@@ -356,10 +374,10 @@ pub fn cli(args: &[String]) {
                 }
             }
         }
-        Some("harvest") => {
-            let Ok(cfg) = Config::load(&crate::config_path()) else { return };
-            let n = harvest(&cfg);
-            println!("harvested {n} lines into {}", vault().display());
+        // "harvest" is its old name.
+        Some("commit" | "harvest") => {
+            let done = if save_day() { "saved to its git history" } else { "nothing to do (already saved today, or busy)" };
+            let _ = crate::fsutil::outln(&format!("{}: {done}", vault().display()));
         }
         Some("index") => {
             let v = vault();
@@ -368,123 +386,87 @@ pub fn cli(args: &[String]) {
                 n += rebuild_index(&e.path(), INDEX_LINES).len();
             }
             n += rebuild_index(&v.join("shared"), SHARED_LINES).len();
-            println!("{n} index lines");
+            let _ = crate::fsutil::outln(&format!("{n} index lines"));
         }
         Some("prompt") => {
             let input = crate::events::hook_input().unwrap_or_default();
-            let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            print!("{}", codex_first_prompt(&input));
-            let text = prompt_text(&s("session_id"), &s("transcript_path"));
-            print!("{text}");
-            record_prompt(&input, text.len());
+            let _ = crate::fsutil::out(&prompt_output(&input));
         }
         Some("search") => {
-            let words = args[1..].join(" ");
+            // `--all` first or last: also the digests, the archive and notes put away in cold\.
+            let all = args[1..].iter().any(|a| a == "--all");
+            let words = args[1..].iter().filter(|a| *a != "--all").cloned().collect::<Vec<_>>().join(" ");
             let cwd = std::env::current_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-            print!("{}", search(&words, project_of(&cwd).as_deref()));
+            // Print first: counting the hits can wait for a lock, and the answer must not.
+            let v = vault();
+            let (text, shown) = search_at(&v, &words, project_of(&cwd).as_deref(), all);
+            let _ = crate::fsutil::out(&text);
+            record_hits(&v, &shown, crate::time::now());
         }
-        Some("links") => print!("{}", links_text(&vault(), &args[1..].join(" "))),
+        Some("links") => {
+            let _ = crate::fsutil::out(&links_text(&vault(), &args[1..].join(" ")));
+        }
         Some("check") => {
             let days = args[1..].iter().find_map(|d| d.parse().ok()).unwrap_or(CHECK_DAYS);
             let all = args[1..].iter().any(|a| a == "--all");
-            print!("{}", check_text(&check_at(&vault(), days, crate::time::now()), days, all));
+            let _ = crate::fsutil::out(&check_text(&check_at(&vault(), days, crate::time::now()), days, all));
         }
-        _ => println!("usage: --memory start|prompt|search <words>|links <note>|check [days] [--all]|harvest|index"),
+        _ => {
+            let _ = crate::fsutil::outln("usage: --memory start|prompt|search [--all] <words>|links <note>|check [days] [--all]|commit|index");
+        }
     }
 }
 
-// ---- Harvest -----------------------------------------------------------------
+// ---- The daily commit ----------------------------------------------------------
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-#[serde(default)]
-struct State {
-    /// Chat records changed after this (ms) are read again.
-    records_ms: u64,
-    /// Codex rollouts: bytes already read, and the folder each one works in.
-    offsets: HashMap<String, u64>,
-    cwds: HashMap<String, String>,
-    /// What is already in a digest (newest last, capped).
-    seen: VecDeque<String>,
-    /// The day the vault was last committed to git.
-    committed: String,
-}
-
-fn state_path() -> PathBuf {
-    vault().join(".hive").join("harvest.json")
-}
-
-/// One digest line: (project, unix secs, text, dedupe key).
-type Line = (String, u64, String, String);
-
-/// Append new history to the digests. Returns how many lines were added.
-pub fn harvest(cfg: &Config) -> usize {
+/// The tray's one memory job: save the vault to its local git history, once a day. It writes no
+/// notes and reads no chats (the digests it once wrote stay where they are, found by
+/// `--memory search --all`). True when a commit was made or nothing had changed.
+pub fn save_day() -> bool {
     let v = vault();
-    if !v.exists() {
-        return 0;
-    }
-    let _ = std::fs::create_dir_all(v.join(".hive"));
-    // One harvest at a time (the tray and a command-line run).
-    let lock = v.join(".hive").join("harvest.lock");
-    if !take_lock(&lock) {
-        return 0;
-    }
-    let mut st: State = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    // A full vault means something is wrong: stop adding and say so, rather than grow.
-    let size = dir_size(&v);
-    if size > VAULT_CAP {
-        crate::log(&format!("memory: vault is {} MB, over its {} MB limit; harvest skipped", size >> 20, VAULT_CAP >> 20));
-        let _ = std::fs::remove_file(&lock);
-        return 0;
-    }
-    let now = crate::time::now();
-    let cutoff = now.saturating_sub(BACKFILL_DAYS * crate::time::DAY);
-    let mut lines: Vec<Line> = Vec::new();
-    let started_ms = crate::time::now_ms();
-    let mut budget = READ_BUDGET;
-    chat_records(cfg, &mut st, cutoff, &mut lines);
-    claude_summaries(&mut st, now.saturating_sub(SUMMARY_BACKFILL_DAYS * crate::time::DAY), &mut budget, &mut lines);
-    codex_turns(cfg, &mut st, cutoff, &mut budget, &mut lines);
-    handoffs(cutoff, &mut lines);
-    st.records_ms = started_ms;
-    let seen: HashSet<String> = st.seen.iter().cloned().collect();
-    lines.retain(|l| !seen.contains(&l.3));
-    lines.sort_by_key(|l| l.1);
-    let mut dedupe = HashSet::new();
-    lines.retain(|l| dedupe.insert(l.3.clone()));
-    let kept = write_digests(&v, &lines);
-    let added = kept.len();
-    st.seen.extend(kept);
-    while st.seen.len() > 50_000 {
-        st.seen.pop_front();
-    }
-    if let Ok(t) = serde_json::to_vec(&st) {
-        let tmp = state_path().with_extension("json.tmp");
-        if std::fs::write(&tmp, t).is_ok() {
-            let _ = std::fs::rename(&tmp, state_path());
-        }
-    }
-    let today = ymd(now);
-    if st.committed != today && commit(&v, &today) {
-        st.committed = today;
-        if let Ok(t) = serde_json::to_vec(&st) {
-            let _ = std::fs::write(state_path(), t);
-        }
-    }
-    let _ = std::fs::remove_file(&lock);
-    if added > 0 {
-        crate::log(&format!("memory: {added} new digest lines"));
-    }
-    added
+    v.exists() && save_day_at(&v, &ymd(crate::time::now()))
 }
 
-/// The harvest lock: a stale one (over 10 minutes) is cleared; `false` when another
-/// harvest holds it. Two overlapping harvests therefore never both write a digest.
-fn take_lock(lock: &Path) -> bool {
-    let stale = std::fs::metadata(lock).and_then(|m| m.modified()).ok().is_some_and(|t| t.elapsed().map_or(false, |e| e.as_secs() > 600));
-    if stale {
-        let _ = std::fs::remove_file(lock);
+fn save_day_at(v: &Path, today: &str) -> bool {
+    let _ = std::fs::create_dir_all(v.join(".hive"));
+    // One at a time (the tray and a command-line run). The OS frees the lock if this process
+    // dies; the lock file itself is never deleted.
+    let Some(_lock) = take_lock(&v.join(".hive").join("harvest.lock")) else { return false };
+    // `committed` is the day of the last commit. The rest of the file is an older Hive's reading
+    // positions: kept as they are, so going back to it repeats nothing.
+    let file = v.join(".hive").join("harvest.json");
+    let mut st: serde_json::Map<String, serde_json::Value> = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(_) => return false, // busy: the next round tries again
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(st) => st,
+            Err(e) => {
+                let bad = file.with_extension("json.bad");
+                let _ = std::fs::rename(&file, &bad);
+                crate::log(&format!("memory: harvest.json did not parse ({e}); moved to {}", bad.display()));
+                Default::default()
+            }
+        },
+    };
+    if st.get("committed").and_then(|d| d.as_str()) == Some(today) {
+        return false;
     }
-    std::fs::OpenOptions::new().write(true).create_new(true).open(lock).is_ok()
+    // A full vault means something is wrong: say so, rather than commit it all.
+    let size = dir_size(v);
+    if size > VAULT_CAP {
+        crate::log(&format!("memory: vault is {} MB, over its {} MB limit; daily commit skipped", size >> 20, VAULT_CAP >> 20));
+        return false;
+    }
+    if !commit(v, today) {
+        return false;
+    }
+    st.insert("committed".into(), today.into());
+    serde_json::to_vec(&st).is_ok_and(|t| crate::fsutil::write_atomic(&file, &t).is_ok())
+}
+
+/// The commit lock: None when another run holds it. Held until the guard drops.
+fn take_lock(lock: &Path) -> Option<crate::fsutil::Lock> {
+    crate::fsutil::lock_for(&lock.with_extension(""), std::time::Duration::ZERO)
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -496,7 +478,7 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// The vault's daily git commit: history to undo a bad edit from any account. Local
-/// only (never pushed); `.hive` (the harvest's own state) is not committed.
+/// only (never pushed); `.hive` (Hive's own state) is not committed.
 fn commit(v: &Path, day: &str) -> bool {
     commit_msg(v, &format!("memory {day}"))
 }
@@ -558,29 +540,13 @@ fn chat_of(rest: &str) -> Option<(String, bool)> {
     Some((rest[..end].trim().to_lowercase(), tagged)).filter(|k| !k.0.is_empty())
 }
 
-/// The `[state]` tag of a digest entry without its clock; empty when it has none.
-fn state_of(rest: &str) -> String {
-    rest.find("]: ").and_then(|c| rest[..c].rfind(" [").map(|o| rest[o + 2..c].to_string())).unwrap_or_default()
-}
-
-/// Whether two digest entries (no clock) are about one chat. Claude chats only: the
-/// entry must name `<account> · <title>`. An untagged entry's title ends at its first
-/// ": ", so it matches a tagged chat whose title starts with it.
-fn same_chat(a: &str, b: &str) -> bool {
-    let (Some((ka, ta)), Some((kb, tb))) = (chat_of(a), chat_of(b)) else { return false };
-    if !ka.contains(" · ") || !kb.contains(" · ") {
-        return false;
-    }
-    ka == kb || (!ta && kb.starts_with(&format!("{ka}: "))) || (!tb && ka.starts_with(&format!("{kb}: ")))
-}
-
 /// Best first: more matching words, then dead-end notes, then notes before digest lines, the chat's own project,
 /// newest. A chat's digest lines keep only the newest 2 (progress ticks of a busy chat
 /// would otherwise fill every slot).
 fn rank_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.dead.cmp(&a.dead)).then(b.note.cmp(&a.note)).then(b.mine.cmp(&a.mine)).then(b.mtime.cmp(&a.mtime)).then(b.line_no.cmp(&a.line_no)));
-    // A line without a state tag cuts its title at the first ": ", so "acct · AS W5" is the
-    // same chat as a tagged "acct · AS W5: recipe installer".
+    // A line without a state tag cuts its title at the first ": ", so "acct · App W1" is the
+    // same chat as a tagged "acct · App W1: recipe installer".
     let keys: HashSet<String> = hits.iter().filter_map(|h| h.chat.clone()).collect();
     for h in &mut hits {
         if let Some(c) = &h.chat {
@@ -606,37 +572,333 @@ fn rank_hits(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits
 }
 
-/// The best matching lines across notes and digests: notes before digest lines at equal
-/// match, then the chat's own project, newest first, at most 2 lines per chat. Capped at 10
-/// lines and 3 KB.
-pub fn search(words: &str, project: Option<&str>) -> String {
-    let v = vault();
-    let (out, shown) = search_at(&v, words, project);
-    record_hits(&v, &shown, crate::time::now());
-    out
-}
-
-/// Whether a note's frontmatter says `type: dead-end` (an approach that failed after real effort).
+/// Whether a note's frontmatter says `type: dead-end`: an approach that failed after real effort.
 fn is_dead_end(text: &str) -> bool {
     let t = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(fm) = t.strip_prefix("---").and_then(|r| r.split("\n---").next()) else { return false };
     fm.lines().any(|l| l.trim_start().strip_prefix("type:").is_some_and(|v| v.trim().trim_matches(['"', '\'']).eq_ignore_ascii_case("dead-end")))
 }
 
-/// What one file gave a search: its name entry (notes only) and its matching lines.
-struct FileHits {
-    name: Option<(String, PathBuf)>,
-    hits: Vec<Hit>,
+/// Words that carry no meaning in a search. Left out of queries and of a note's length.
+const STOP: [&str; 41] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how", "i", "in", "is", "it", "its", "of", "on", "or", "our", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who",
+    "why", "will", "with", "my", "we", "you", "should", "did",
+];
+/// Weight of a note's name, project folder, description and body in the ranking, and how much
+/// each one's length counts against it.
+const FIELD_WEIGHT: [f64; 4] = [4.0, 2.0, 3.0, 1.0];
+const FIELD_LENGTH: [f64; 4] = [0.3, 0.0, 0.5, 0.75];
+/// How fast repeats of one word stop adding to a note's score.
+const REPEATS: f64 = 1.2;
+/// A dead end, and a note of the chat's own project or of `shared` (rules for every project),
+/// each win a near tie by this factor.
+const NEAR_TIE: f64 = 1.1;
+/// A note changed today wins a near tie by this much; half of it is gone every 30 days. Less than
+/// `NEAR_TIE`, so a newer plain note never passes a dead end that says the same.
+const NEWER: f64 = 0.06;
+const NEWER_DAYS: f64 = 30.0;
+/// Slots kept for digest and other lines when they hold every searched word (`--all`).
+const LINE_SLOTS: usize = 3;
+
+/// A word without its common endings, so "uploads", "uploading" and "uploaded" meet.
+fn stem(w: &mut String) {
+    let n = w.chars().count();
+    if n > 4 && w.ends_with("ies") {
+        w.truncate(w.len() - 3);
+        w.push('y');
+        return;
+    }
+    if n > 4 && w.ends_with("ing") {
+        w.truncate(w.len() - 3);
+    } else if n > 4 && w.ends_with("ed") {
+        w.truncate(w.len() - 2);
+    } else if n > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        w.pop();
+    }
+    if w.len() > 3 && w.ends_with('e') {
+        w.pop();
+    }
+    let b = w.as_bytes();
+    if let [.., x, y] = *b {
+        if b.len() > 3 && x == y && y.is_ascii_alphabetic() && !matches!(y, b'l' | b's') {
+            w.pop();
+        }
+    }
 }
 
-/// Read one file and collect its matching lines; `None` when it cannot be read.
-fn search_file(v: &Path, path: &Path, mtime: u64, terms: &[String], need: usize, project: Option<&str>) -> Option<FileHits> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// Every searchable word of a text, lower case and stemmed. One buffer is reused: a search
+/// goes over the whole vault each time.
+fn each_word(text: &str, mut f: impl FnMut(&str)) {
+    let mut w = String::new();
+    let mut end = |w: &mut String| {
+        if w.chars().nth(1).is_some() && !STOP.contains(&w.as_str()) {
+            let full: &[&str] = match w.as_str() {
+                "pmax" => &["performance", "max"],
+                "colour" => &["color"],
+                "tt" => &["tiktok"],
+                _ => &[],
+            };
+            if full.is_empty() {
+                stem(w);
+                f(w);
+            }
+            for x in full {
+                w.clear();
+                w.push_str(x);
+                stem(w);
+                f(w);
+            }
+        }
+        w.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            w.push(c.to_ascii_lowercase());
+        } else if !c.is_ascii() && c.is_alphanumeric() {
+            w.extend(c.to_lowercase());
+        } else if !w.is_empty() {
+            end(&mut w);
+        }
+    }
+    end(&mut w);
+}
+
+/// `each_word` for counting: how many words `text` has, and how often each of `stems` is among
+/// them. The same answer several times faster, as nearly every word is only counted: a stem keeps
+/// its word's first letter, so a word is stemmed only when its first letter fits. Words with
+/// letters outside ASCII, and the ones that stand for others, go through `each_word`.
+fn count_words(text: &str, stems: &[String], first: &[bool; 256], mut hit: impl FnMut(usize)) -> u32 {
+    let b = text.as_bytes();
+    let (mut n, mut i, mut w) = (0, 0, String::new());
+    let word = |c: u8| c.is_ascii_alphanumeric() || c >= 0x80;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        let mut ascii = true;
+        while i < b.len() && word(b[i]) {
+            ascii &= b[i] < 0x80;
+            i += 1;
+        }
+        let run = &text[from..i];
+        if !ascii || ["pmax", "colour", "tt"].iter().any(|a| run.eq_ignore_ascii_case(a)) {
+            each_word(run, |w| {
+                n += 1;
+                if let Some(k) = stems.iter().position(|s| s == w) {
+                    hit(k);
+                }
+            });
+            continue;
+        }
+        if run.len() < 2 || (run.len() <= 6 && STOP.iter().any(|s| s.len() == run.len() && run.eq_ignore_ascii_case(s))) {
+            continue;
+        }
+        n += 1;
+        if first[b[from].to_ascii_lowercase() as usize] {
+            w.clear();
+            w.push_str(run);
+            w.make_ascii_lowercase();
+            stem(&mut w);
+            if let Some(k) = stems.iter().position(|s| *s == w) {
+                hit(k);
+            }
+        }
+    }
+    n
+}
+
+/// Which first bytes the searched stems have.
+fn first_bytes(stems: &[String]) -> [bool; 256] {
+    let mut first = [false; 256];
+    for s in stems {
+        first[s.as_bytes()[0] as usize] = true;
+    }
+    first
+}
+
+/// What a search asks for.
+struct Query {
+    /// Stemmed words, once each, for whole notes.
+    stems: Vec<String>,
+    /// Plain lower-case words, for single lines (digests).
+    words: Vec<String>,
+}
+
+impl Query {
+    /// None when there is nothing to search for.
+    fn new(text: &str) -> Option<Query> {
+        let all: Vec<String> = text.split_whitespace().map(|w| w.to_lowercase()).filter(|w| w.chars().count() >= 2).collect();
+        // Short words ("up", "to") match nearly everything: used only when nothing longer is given.
+        let pick = |keep: &dyn Fn(&str) -> bool| -> Vec<String> { all.iter().filter(|w| keep(w)).cloned().collect() };
+        let mut words = pick(&|w| w.chars().count() >= 3 && !STOP.contains(&w));
+        for w in &mut words {
+            let bare = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if bare.chars().count() >= 3 {
+                *w = bare.to_string();
+            }
+        }
+        if words.is_empty() {
+            words = pick(&|w| w.chars().count() >= 3);
+        }
+        if words.is_empty() {
+            words = all;
+        }
+        let mut stems: Vec<String> = Vec::new();
+        each_word(text, |w| {
+            if !stems.iter().any(|s| s == w) {
+                stems.push(w.to_string());
+            }
+        });
+        (!words.is_empty()).then_some(Query { stems, words })
+    }
+}
+
+/// A whole note as a search sees it: how often each searched word is in each field.
+struct NoteDoc {
+    counts: Vec<[u32; 4]>,
+    lens: [u32; 4],
+    /// The text, kept only when some searched word is in it (to pick the line to show).
+    text: Option<String>,
+    rel: String,
+    path: PathBuf,
+    mtime: u64,
+    dead: bool,
+    mine: bool,
+    note: bool,
+}
+
+/// The value of `description:` in a note's frontmatter.
+fn description_of(text: &str) -> &str {
+    let t = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(fm) = t.strip_prefix("---").and_then(|r| r.split("\n---").next()) else { return "" };
+    fm.lines().find_map(|l| l.trim_start().strip_prefix("description:")).unwrap_or("").trim()
+}
+
+/// Whether a file is ranked as a whole note: everything under `shared` and `projects` except
+/// the digests, which are histories of unrelated one-line entries.
+fn is_whole(rel: &str) -> bool {
+    let mut parts = rel.split('\\');
+    match parts.next() {
+        Some("shared") => true,
+        Some("projects") => parts.nth(1) != Some("digest"),
+        _ => false,
+    }
+}
+
+/// Put away: the digests, `archive`, `_archive` and `cold` folders at any depth. A search leaves
+/// these out unless it is asked for all.
+fn is_cold(rel: &str) -> bool {
+    let mut folders: Vec<&str> = rel.split('\\').collect();
+    folders.pop();
+    folders.iter().any(|f| ["archive", "_archive", "cold"].iter().any(|c| f.eq_ignore_ascii_case(c))) || (folders.first() == Some(&"projects") && folders.get(2) == Some(&"digest"))
+}
+
+fn is_mine(rel: &str, project: Option<&str>) -> bool {
+    project.is_some_and(|p| rel.starts_with(&format!("projects\\{p}\\")) || rel.starts_with(&format!("working\\{p}\\")))
+}
+
+/// A file's text; bytes that are not UTF-8 are replaced, so one bad byte does not hide a note.
+fn read_text(path: &Path) -> Option<String> {
+    let b = std::fs::read(path).ok()?;
+    Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+fn read_doc(v: &Path, path: &Path, rel: String, mtime: u64, q: &Query, project: Option<&str>) -> Option<NoteDoc> {
+    let text = read_text(path)?;
+    let mut parts = rel.split('\\');
+    let folder = if parts.next() == Some("projects") { parts.next().unwrap_or("") } else { "shared" };
+    let stem_name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut counts = vec![[0u32; 4]; q.stems.len()];
+    let mut lens = [0u32; 4];
+    let first = first_bytes(&q.stems);
+    for (i, field) in [stem_name.as_str(), folder, description_of(&text), after_frontmatter(&text)].into_iter().enumerate() {
+        lens[i] = count_words(field, &q.stems, &first, |k| counts[k][i] += 1);
+    }
+    let note = is_note_in(v, path);
+    let hit = counts.iter().any(|c| c.iter().any(|n| *n > 0));
+    let (dead, mine) = (note && is_dead_end(&text), is_mine(&rel, project) || rel.starts_with("shared\\"));
+    Some(NoteDoc { counts, lens, text: hit.then_some(text), rel, path: path.to_path_buf(), mtime, dead, mine, note })
+}
+
+/// The notes that hold a searched word, best first (BM25 over name, folder, description and
+/// body), with the weight of each searched word. A word few notes have counts more than one
+/// many have, and a note with more of the searched words beats one that repeats a single word.
+fn rank_notes(docs: Vec<NoteDoc>, asked: usize, now: u64) -> (Vec<(f64, NoteDoc)>, Vec<f64>) {
+    let n = docs.len() as f64;
+    let mut avg = [0.0; 4];
+    for (i, a) in avg.iter_mut().enumerate() {
+        *a = (docs.iter().map(|d| d.lens[i] as f64).sum::<f64>() / n.max(1.0)).max(1e-9);
+    }
+    let rare: Vec<f64> = (0..asked)
+        .map(|k| {
+            let df = docs.iter().filter(|d| d.counts[k].iter().any(|c| *c > 0)).count() as f64;
+            (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+        })
+        .collect();
+    let mut out: Vec<(f64, NoteDoc)> = Vec::new();
+    for d in docs {
+        let (mut score, mut matched) = (0.0, 0);
+        for (k, c) in d.counts.iter().enumerate() {
+            let x: f64 = (0..4).map(|i| FIELD_WEIGHT[i] * c[i] as f64 / (1.0 - FIELD_LENGTH[i] + FIELD_LENGTH[i] * d.lens[i] as f64 / avg[i])).sum();
+            if x > 0.0 {
+                score += rare[k] * x / (REPEATS + x);
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            continue;
+        }
+        score *= (matched as f64 / asked as f64).sqrt();
+        for near in [d.dead, d.mine] {
+            if near {
+                score *= NEAR_TIE;
+            }
+        }
+        let days = now.saturating_sub(d.mtime) as f64 / crate::time::DAY as f64;
+        score *= 1.0 + NEWER * 0.5f64.powf(days / NEWER_DAYS);
+        out.push((score, d));
+    }
+    out.sort_by(|(a, x), (b, y)| b.total_cmp(a).then(y.dead.cmp(&x.dead)).then(y.mine.cmp(&x.mine)).then(y.mtime.cmp(&x.mtime)).then(x.rel.cmp(&y.rel)));
+    (out, rare)
+}
+
+/// The line of a note that says most about the search: its number (from 1) and text. When only
+/// the note's name matched, its description.
+fn best_line<'a>(text: &'a str, q: &Query, rare: &[f64]) -> (usize, &'a str) {
+    let mut best: Option<(f64, usize, &str)> = None;
+    let mut plain: Option<(bool, usize, &str)> = None;
+    let first = first_bytes(&q.stems);
+    for (n, line) in text.lines().enumerate() {
+        if line.len() < 8 || line.starts_with("<!--") {
+            continue;
+        }
+        let described = line.trim_start().starts_with("description:");
+        if plain.is_none_or(|p| described && !p.0) {
+            plain = Some((described, n + 1, line));
+        }
+        let mut found = vec![false; q.stems.len()];
+        count_words(line, &q.stems, &first, |k| found[k] = true);
+        let score: f64 = found.iter().zip(rare).filter(|(f, _)| **f).map(|(_, r)| r).sum();
+        if score > best.map_or(0.0, |b| b.0) {
+            best = Some((score, n + 1, line));
+        }
+    }
+    best.map(|b| (b.1, b.2)).or(plain.map(|p| (p.1, p.2))).unwrap_or((1, ""))
+}
+
+fn hit_text(dead: bool, rel: &str, line_no: usize, line: &str) -> String {
+    format!("- {}{rel}:{line_no}: {}", if dead { "Dead end: " } else { "" }, clip(line.trim_start_matches(['-', ' ', '#']), 180))
+}
+
+/// The matching lines of one file, each on its own: digests, to-do lists and the archive.
+fn line_hits(v: &Path, path: &Path, rel: &str, mtime: u64, q: &Query, project: Option<&str>) -> Vec<Hit> {
+    let Some(text) = read_text(path) else { return Vec::new() };
+    let need = q.words.len().div_ceil(2);
     let note = is_note_in(v, path);
     let dead = note && is_dead_end(&text);
-    let name = if note { path.file_stem().map(|stem| (stem.to_string_lossy().to_lowercase(), path.to_path_buf())) } else { None };
-    let rel = path.strip_prefix(v).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
-    let mine = project.is_some_and(|p| rel.starts_with(&format!("projects\\{p}\\")) || rel.starts_with(&format!("working\\{p}\\")));
+    let mine = is_mine(rel, project);
     // A note's links are the whole note's; a digest line's are its own.
     let mut note_links: Option<Vec<String>> = None;
     let mut hits = Vec::new();
@@ -645,45 +907,30 @@ fn search_file(v: &Path, path: &Path, mtime: u64, terms: &[String], need: usize,
             continue;
         }
         let l = line.to_lowercase();
-        let score = terms.iter().filter(|t| l.contains(t.as_str())).count();
+        let score = q.words.iter().filter(|t| l.contains(t.as_str())).count();
         if score >= need {
             let links = if note { note_links.get_or_insert_with(|| links_in(&text)).clone() } else { links_in(line) };
-            let text = format!("- {}{rel}:{}: {}", if dead { "Dead end: " } else { "" }, n + 1, clip(line.trim_start_matches(['-', ' ', '#']), 180));
             let chat = if note { None } else { chat_key(line) };
-            hits.push(Hit { score, dead, note, mine, mtime, line_no: n + 1, chat, text, path: path.to_path_buf(), links });
+            hits.push(Hit { score, dead, note, mine, mtime, line_no: n + 1, chat, text: hit_text(dead, rel, n + 1, line), path: path.to_path_buf(), links });
         }
     }
-    Some(FileHits { name, hits })
+    hits
 }
 
-/// `search` against the vault at `v`: the text, and the notes (vault-relative paths) it showed.
-fn search_at(v: &Path, words: &str, project: Option<&str>) -> (String, Vec<String>) {
-    // Short words ("up", "to") match nearly everything: used only when nothing longer is given.
-    let all: Vec<String> = words.split_whitespace().map(|w| w.to_lowercase()).filter(|w| w.chars().count() >= 2).collect();
-    let long: Vec<String> = all.iter().filter(|w| w.chars().count() >= 3).cloned().collect();
-    let terms = if long.is_empty() { all } else { long };
-    if terms.is_empty() {
-        return ("Usage: --memory search <words>\n".into(), Vec::new());
-    }
-    let mut files = Vec::new();
-    md_files(v, &mut files);
-    let need = terms.len().div_ceil(2);
-    // Note names (lower case) to their files, for the links under each hit.
-    let mut names: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut hits: Vec<Hit> = Vec::new();
-    // Reading 1,600 files is most of the time: workers take files in turn and the results are
-    // put back in walk order, so the ranking ties break exactly as a single pass would.
+/// Run `f` on every item on up to 8 threads; results come back in the items' order.
+/// (Opening thousands of small files is most of a search's time.)
+fn on_threads<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-    let mut done: Vec<(usize, Option<FileHits>)> = std::thread::scope(|s| {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(items.len().max(1));
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 s.spawn(|| {
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((path, mtime)) = files.get(i) else { break };
-                        mine.push((i, search_file(v, path, *mtime, &terms, need, project)));
+                        let Some(x) = items.get(i) else { break };
+                        mine.push((i, f(x)));
                     }
                     mine
                 })
@@ -692,16 +939,61 @@ fn search_at(v: &Path, words: &str, project: Option<&str>) -> (String, Vec<Strin
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     done.sort_by_key(|(i, _)| *i);
-    for (_, f) in done {
-        let Some(f) = f else { continue };
-        if let Some((stem, path)) = f.name {
-            names.entry(stem).or_default().push(path);
-        }
-        hits.extend(f.hits);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Search the vault at `v`: the text to print, and the notes (vault-relative paths) it showed.
+/// Whole notes come first, one line each (`rank_notes`); other lines (to-do lists) fill the slots
+/// notes leave empty, and one that holds every searched word keeps a slot. What `is_cold` names is
+/// left out. With `all` it is in too, twice as many lines are shown, and digest and other lines
+/// keep up to 3 slots. Capped at 3 KB.
+fn search_at(v: &Path, words: &str, project: Option<&str>, all: bool) -> (String, Vec<String>) {
+    enum Found {
+        Doc(Option<NoteDoc>),
+        Lines(Vec<Hit>),
     }
-    let total = hits.len();
-    let mut hits = rank_hits(hits);
-    hits.truncate(SEARCH_LINES);
+    let Some(q) = Query::new(words) else { return ("Usage: --memory search <words>\n".into(), Vec::new()) };
+    let files = search_files(v, all);
+    let most = if all { SEARCH_LINES_ALL } else { SEARCH_LINES };
+    // Note names (lower case) to their files, for the links under each hit.
+    let mut names: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (path, _) in files.iter().filter(|(p, _)| is_note_in(v, p)) {
+        if let Some(stem) = path.file_stem() {
+            names.entry(stem.to_string_lossy().to_lowercase()).or_default().push(path.clone());
+        }
+    }
+    let (mut docs, mut lines) = (Vec::new(), Vec::new());
+    for f in on_threads(&files, |(path, mtime)| {
+        let rel = rel_of(v, path);
+        if is_whole(&rel) {
+            Found::Doc(read_doc(v, path, rel, *mtime, &q, project))
+        } else {
+            Found::Lines(line_hits(v, path, &rel, *mtime, &q, project))
+        }
+    }) {
+        match f {
+            Found::Doc(d) => docs.extend(d),
+            Found::Lines(l) => lines.extend(l),
+        }
+    }
+    let (ranked, rare) = rank_notes(docs, q.stems.len(), crate::time::now());
+    if ranked.is_empty() {
+        // Part of a word ("quok" for "quokka") is no whole word of any note: match its lines.
+        let whole: Vec<&(PathBuf, u64)> = files.iter().filter(|(p, _)| is_whole(&rel_of(v, p))).collect();
+        lines.extend(on_threads(&whole, |(path, mtime)| line_hits(v, path, &rel_of(v, path), *mtime, &q, project)).into_iter().flatten());
+    }
+    let total = ranked.len() + lines.len();
+    let lines = rank_hits(lines);
+    let full = lines.iter().filter(|h| h.score == q.words.len()).count();
+    let kept = if all { full.clamp(1, LINE_SLOTS).min(lines.len()) } else { full.min(1) };
+    let mut hits: Vec<Hit> = Vec::new();
+    for (_, d) in ranked.into_iter().take(most - kept) {
+        let text = d.text.unwrap_or_default();
+        let (line_no, line) = best_line(&text, &q, &rare);
+        hits.push(Hit { score: 0, dead: d.dead, note: d.note, mine: d.mine, mtime: d.mtime, line_no, chat: None, text: hit_text(d.dead, &d.rel, line_no, line), path: d.path, links: links_in(&text) });
+    }
+    let room = most - hits.len();
+    hits.extend(lines.into_iter().take(room));
     // A linked note already in the results, or already shown once, is not shown again.
     let mut seen: HashSet<PathBuf> = hits.iter().map(|h| h.path.clone()).collect();
     let mut linked = 0;
@@ -743,10 +1035,11 @@ fn search_at(v: &Path, words: &str, project: Option<&str>) -> (String, Vec<Strin
         }
     }
     if out.is_empty() {
-        return (format!("No matches for \"{words}\" in {}.\n", v.display()), Vec::new());
+        let more = if all { "" } else { " Old digests, the archive and cold notes: search --all." };
+        return (format!("No matches for \"{words}\" in {}.{more}\n", v.display()), Vec::new());
     }
-    if total > SEARCH_LINES {
-        out.push_str(&format!("({total} matching lines; add a word to narrow it)\n"));
+    if total > most {
+        out.push_str(&format!("({total} matches; add a word to narrow it)\n"));
     }
     (out, shown)
 }
@@ -755,6 +1048,8 @@ fn search_at(v: &Path, words: &str, project: Option<&str>) -> (String, Vec<Strin
 
 /// A note no search returned for this long is listed by `--memory check`.
 const UNUSED_DAYS: u64 = 30;
+/// The longest a search waits to count its hits (it has printed them by then).
+const HITS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `<vault>\.hive\search-hits.json`: one entry per note a search returned, never the query.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -790,10 +1085,9 @@ fn read_hits(file: &Path) -> Option<SearchHits> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
-/// Count each note in `shown` as returned at `now`. A short lock file keeps two searches at
-/// once from losing each other's update; when it cannot be had in about 3 seconds the
-/// search simply is not counted. The final rename is retried a few times (a reader or
-/// scanner can hold the file for a moment on Windows). Entries for notes that no longer exist are dropped once a day.
+/// Count each note in `shown` as returned at `now`, under the file's lock. When the lock cannot
+/// be had in 3 seconds, or the file cannot be read right now, the search simply is not counted.
+/// Entries for notes that no longer exist are dropped once a day.
 fn record_hits(v: &Path, shown: &[String], now: u64) {
     let Some(file) = hits_path(v) else { return };
     if shown.is_empty() {
@@ -801,65 +1095,60 @@ fn record_hits(v: &Path, shown: &[String], now: u64) {
     }
     let Some(dir) = file.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
-    let lock = file.with_extension("lock");
-    let mut tries = 0;
-    loop {
-        let stale = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().is_some_and(|t| t.elapsed().map_or(false, |e| e.as_secs() > 5));
-        if stale {
-            let _ = std::fs::remove_file(&lock);
+    crate::fsutil::update_json_wait(&file, HITS_WAIT, |h: &mut SearchHits| {
+        if h.since == 0 {
+            h.since = now;
         }
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
-            break;
+        // Stat-ing every recorded note costs more than the rest of the write: once a day.
+        if now.saturating_sub(h.pruned) >= crate::time::DAY {
+            h.notes.retain(|rel, _| v.join(rel).is_file());
+            h.pruned = now;
         }
-        tries += 1;
-        if tries > 120 {
-            return;
+        for rel in shown {
+            let e = h.notes.entry(rel.clone()).or_default();
+            e.count += 1;
+            e.last = now;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let mut h = read_hits(&file).unwrap_or_default();
-    if h.since == 0 {
-        h.since = now;
-    }
-    // Stat-ing every recorded note costs more than the rest of the write: once a day.
-    if now.saturating_sub(h.pruned) >= crate::time::DAY {
-        h.notes.retain(|rel, _| v.join(rel).is_file());
-        h.pruned = now;
-    }
-    for rel in shown {
-        let e = h.notes.entry(rel.clone()).or_default();
-        e.count += 1;
-        e.last = now;
-    }
-    if let Ok(t) = serde_json::to_vec(&h) {
-        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, t).is_ok() {
-            let mut renamed = false;
-            for i in 0..5 {
-                if std::fs::rename(&tmp, &file).is_ok() {
-                    renamed = true;
-                    break;
-                }
-                if i < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
-            if !renamed {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+        true
+    });
+}
+
+/// The files a search reads, by path. Folders are listed on threads, a level at a time, and what
+/// `is_cold` names is not even opened unless `all` asks for it (a vault has a folder or two per
+/// project, and listing them one after another took as long as reading the notes).
+fn search_files(v: &Path, all: bool) -> Vec<(PathBuf, u64)> {
+    let (mut files, mut level) = (Vec::new(), vec![v.to_path_buf()]);
+    while !level.is_empty() {
+        let listed = on_threads(&level, |dir| {
+            let (mut files, mut dirs) = (Vec::new(), Vec::new());
+            list_md(dir, &mut files, &mut dirs);
+            (files, dirs)
+        });
+        level.clear();
+        for (f, d) in listed {
+            files.extend(f);
+            level.extend(d.into_iter().filter(|d| all || !is_cold(&format!("{}\\", rel_of(v, d)))));
         }
     }
-    let _ = std::fs::remove_file(&lock);
+    files.sort_unstable();
+    files
 }
 
 fn md_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    let mut dirs = Vec::new();
+    list_md(dir, out, &mut dirs);
+    for d in dirs {
+        md_files(&d, out);
+    }
+}
+
+/// One folder's notes (with when each changed) and the folders in it, without the hidden ones.
+fn list_md(dir: &Path, out: &mut Vec<(PathBuf, u64)>, dirs: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
         match e.file_type() {
-            Ok(t) if t.is_dir() && !name.starts_with('.') => md_files(&p, out),
+            Ok(t) if t.is_dir() && !name.starts_with('.') => dirs.push(p),
             Ok(t) if t.is_file() && name.ends_with(".md") && name != "INDEX.md" => {
                 let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                 out.push((p, mtime));
@@ -955,7 +1244,7 @@ fn links_text(v: &Path, name: &str) -> String {
     let mut out = String::new();
     for p in found.iter().take(3) {
         let Some(n) = by_path.get(p.as_path()) else { continue };
-        out.push_str(&format!("[[{}]] {}: {}\n", n.name, rel_of(v, p), clip(&n.description, DESC_CHARS)));
+        out.push_str(&format!("[[{}]] {}: {}\n", n.name, rel_of(v, p), clip(&n.description, INDEX_LINE)));
         let to: Vec<String> = links_in(&n.text)
             .iter()
             .map(|l| match resolve(&names, l, p.parent(), v) {
@@ -1020,6 +1309,15 @@ fn expand(s: &str) -> String {
     }
 }
 
+/// A path up to the folder holding a `*` pattern (`A:\a b\build\target-*` is `A:\a b\build`), so a
+/// spaced folder with a pattern tail is still found on disk word by word.
+fn before_glob(s: &str) -> &str {
+    match s.find('*') {
+        Some(star) => s[..star].rfind(['\\', '/']).map_or(s, |sep| &s[..sep]),
+        None => s,
+    }
+}
+
 /// Where a path written in running prose really ends. A space ends it, unless the longer
 /// text is a path that exists, or the words run on to a file name (`.../Open sample tool.bat`),
 /// or each next word is capitalized or holds a separator (`D:\My Drive\Project Notes`).
@@ -1039,7 +1337,7 @@ fn real_end(c: &str) -> &str {
     }
     // 1. The longest run of words that exists on disk.
     for k in (1..words.len().min(9)).rev() {
-        if Path::new(&expand(&c[..ends[k]])).exists() {
+        if Path::new(&expand(before_glob(&c[..ends[k]]))).exists() {
             return &c[..ends[k]];
         }
     }
@@ -1348,7 +1646,11 @@ fn edits(a: &str, b: &str) -> usize {
 /// gone, or a letter or two apart (two for long names).
 fn near_names(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
-    let (a, b) = (norm(a), norm(b));
+    near_norm(&norm(a), &norm(b))
+}
+
+/// `near_names` for names already lower case with only letters and digits.
+fn near_norm(a: &str, b: &str) -> bool {
     let short = a.len().min(b.len());
     if a == b {
         return true;
@@ -1356,7 +1658,7 @@ fn near_names(a: &str, b: &str) -> bool {
     if short < 6 || a.len().abs_diff(b.len()) > 2 {
         return false;
     }
-    edits(&a, &b) <= if short >= 12 { 2 } else { 1 }
+    edits(a, b) <= if short >= 12 { 2 } else { 1 }
 }
 
 /// What `--memory check` found. Report only: nothing is changed.
@@ -1395,41 +1697,72 @@ impl Check {
     }
 }
 
+/// `f` over every item on a few threads, results in item order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let size = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let f = &f;
+        let hs: Vec<_> = items.chunks(size).map(|ch| s.spawn(move || ch.iter().map(f).collect::<Vec<R>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
 /// Check every note in the vault at `v`: not updated in `days`, links to notes that
 /// don't exist, paths that no longer exist, and likely duplicates.
 fn check_at(v: &Path, days: u64, now: u64) -> Check {
-    let all = notes_at(v);
+    // The two walks of the vault run side by side.
+    let (all, files) = std::thread::scope(|s| {
+        let walk = s.spawn(|| {
+            let mut files = Vec::new();
+            md_files(v, &mut files);
+            files
+        });
+        let all = notes_at(v);
+        (all, walk.join().unwrap_or_default())
+    });
     let before = ymd(now.saturating_sub(days * crate::time::DAY));
     // A link may name any Markdown file in the vault (a to-do list, a digest), not only notes.
-    let mut files = Vec::new();
-    md_files(v, &mut files);
     let mut known: HashSet<String> = files.iter().filter_map(|(p, _)| p.file_stem()).map(|s| s.to_string_lossy().to_lowercase()).collect();
     known.insert("index".into());
     let mut c = Check { notes: all.len(), ..Default::default() };
-    for n in &all {
-        let rel = rel_of(v, &n.path);
-        if n.updated.as_str() < before.as_str() {
-            c.old.push((rel.clone(), n.updated.clone()));
+    // Each note is checked on its own, so the work is spread over threads; results keep note order.
+    // Paths are asked about once per run, however many notes name them.
+    let seen: std::sync::Mutex<HashMap<String, bool>> = std::sync::Mutex::new(HashMap::new());
+    let gone = |p: &str| -> bool {
+        if let Some(&r) = seen.lock().ok().and_then(|g| g.get(p).copied()).as_ref() {
+            return r;
         }
+        let r = path_missing(p);
+        if let Ok(mut g) = seen.lock() {
+            g.insert(p.to_string(), r);
+        }
+        r
+    };
+    let per: Vec<(Option<(String, String)>, Option<(String, Vec<String>)>, Option<(String, Vec<String>)>)> = par_map(&all, |n| {
+        let rel = rel_of(v, &n.path);
+        let old = (n.updated.as_str() < before.as_str()).then(|| (rel.clone(), n.updated.clone()));
         // Links to pictures and other files are not note links.
         let asset = |l: &str| l.rsplit_once('.').is_some_and(|(_, x)| ["png", "jpg", "jpeg", "gif", "svg", "webp", "pdf", "mp4", "canvas"].contains(&x));
         let broken: Vec<String> = links_in(&n.text).into_iter().filter(|l| !known.contains(l) && !asset(l)).collect();
-        if !broken.is_empty() {
-            c.broken.push((rel.clone(), broken));
-        }
+        let broken = (!broken.is_empty()).then(|| (rel.clone(), broken));
         // The original text, for the paths' real spelling.
         let text = std::fs::read_to_string(&n.path).unwrap_or_default();
         let missing: Vec<String> = paths_in(after_frontmatter(&text))
             .into_iter()
-            .filter(|p| path_missing(p))
+            .filter(|p| gone(p))
             .map(|p| match moved_to(&p) {
                 Some(to) => format!("{p} (moved to {to}?)"),
                 None => p,
             })
             .collect();
-        if !missing.is_empty() {
-            c.missing.push((rel, missing));
-        }
+        let missing = (!missing.is_empty()).then(|| (rel, missing));
+        (old, broken, missing)
+    });
+    for (o, b, m) in per {
+        c.old.extend(o);
+        c.broken.extend(b);
+        c.missing.extend(m);
     }
     c.old.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
     if let Some(h) = hits_path(v).and_then(|f| read_hits(&f)).filter(|h| h.since > 0) {
@@ -1451,16 +1784,56 @@ fn check_at(v: &Path, days: u64, now: u64) -> Check {
     }
     // Duplicates: the same description anywhere, or near-same names in one folder (or
     // one of them in shared, which every project sees).
+    // Names and descriptions are made comparable once, not once per pair.
+    let norm = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+    let keys: Vec<(String, String)> = all.iter().map(|n| (norm(&n.name), n.description.trim().to_ascii_lowercase())).collect();
+    // Letter counts: names that differ by k edits differ in at most 2k letter counts, a cheap way to rule out most pairs.
+    let hist: Vec<[u8; 36]> = keys
+        .iter()
+        .map(|(n, _)| {
+            let mut h = [0u8; 36];
+            for b in n.bytes() {
+                let i = if b.is_ascii_digit() { usize::from(b - b'0') + 26 } else { usize::from(b - b'a') };
+                h[i] = h[i].saturating_add(1);
+            }
+            h
+        })
+        .collect();
+    // Only notes that share a description or have names of about the same length can pair up.
+    let mut by_desc: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, (nm, d)) in keys.iter().enumerate() {
+        if !all[i].description.is_empty() {
+            by_desc.entry(d.as_str()).or_default().push(i);
+        }
+        by_len.entry(nm.len()).or_default().push(i);
+    }
     for (i, a) in all.iter().enumerate() {
-        for b in &all[i + 1..] {
-            let same_desc = !a.description.is_empty() && a.description.trim().eq_ignore_ascii_case(b.description.trim());
-            let together = a.folder == b.folder || a.folder == "shared" || b.folder == "shared";
+        let (na, da) = &keys[i];
+        let mut cands: Vec<usize> = Vec::new();
+        if !a.description.is_empty() {
+            cands.extend(by_desc[da.as_str()].iter().copied().filter(|&j| j > i));
+        }
+        for len in na.len().saturating_sub(2)..=na.len() + 2 {
+            cands.extend(by_len.get(&len).into_iter().flatten().copied().filter(|&j| j > i));
+        }
+        cands.sort_unstable();
+        cands.dedup();
+        for j in cands {
+            let b = &all[j];
+            let nb = &keys[j].0;
+            let same_desc = !a.description.is_empty() && *da == keys[j].1;
             let why = if same_desc {
                 "same description"
-            } else if together && near_names(&a.name, &b.name) {
-                "near-same name"
             } else {
-                continue;
+                let together = a.folder == b.folder || a.folder == "shared" || b.folder == "shared";
+                let k = if na.len().min(nb.len()) >= 12 { 2 } else { 1 };
+                let apart: u32 = hist[i].iter().zip(&hist[j]).map(|(x, y)| u32::from(x.abs_diff(*y))).sum();
+                if together && (na == nb || apart <= 2 * k) && near_norm(na, nb) {
+                    "near-same name"
+                } else {
+                    continue;
+                }
             };
             c.dupes.push((rel_of(v, &a.path), rel_of(v, &b.path), why));
         }
@@ -1589,388 +1962,26 @@ pub fn prompt_text(session: &str, transcript: &str) -> String {
     }
     let Ok(size) = std::fs::metadata(transcript).map(|m| m.len()) else { return String::new() };
     let path = vault().join(".hive").join("reminded.json");
-    let mut told: HashMap<String, (usize, u64)> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let before = told.get(session).map_or(0, |t| t.0);
-    let Some(level) = remind_level(size, before) else { return String::new() };
-    let now = crate::time::now();
-    told.insert(session.to_string(), (level, now));
-    // Forget chats not seen for two weeks.
-    told.retain(|_, (_, at)| now.saturating_sub(*at) < 14 * crate::time::DAY);
-    if let Ok(t) = serde_json::to_vec(&told) {
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    let read = || -> HashMap<String, (usize, u64)> { std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+    // Cheap check first, without the lock: most prompts need nothing.
+    if remind_level(size, read().get(session).map_or(0, |t| t.0)).is_none() {
+        return String::new();
+    }
+    // Many chats' hooks share this file: re-check and write under the lock.
+    let mut told_now = false;
+    crate::fsutil::update_json_wait::<HashMap<String, (usize, u64)>>(&path, crate::fsutil::HOOK_WAIT, |told| {
+        let Some(level) = remind_level(size, told.get(session).map_or(0, |t| t.0)) else { return false };
+        let now = crate::time::now();
+        told.insert(session.to_string(), (level, now));
+        // Forget chats not seen for two weeks.
+        told.retain(|_, (_, at)| now.saturating_sub(*at) < 14 * crate::time::DAY);
+        told_now = true;
+        true
+    });
+    if !told_now {
+        return String::new(); // another chat's hook told it first, or the file could not be locked
     }
     "Memory: this chat is getting long. If it settled anything a future chat needs (a decision and its why, a preference, a gotcha), save it now as a note in the memory vault, one fact per file. If nothing new, carry on.\n".into()
-}
-
-/// One digest file held in memory while a harvest folds its lines in.
-struct Digest {
-    /// Every line of the file, without newlines.
-    lines: Vec<String>,
-    dirty: bool,
-    /// Dedupe keys of the lines folded in, kept only if the file is written.
-    keys: Vec<String>,
-}
-
-impl Digest {
-    fn size(&self) -> u64 {
-        self.lines.iter().map(|l| l.len() as u64 + 1).sum()
-    }
-}
-
-/// Fold one entry (`HH:MM text`) into the day section that starts at `from`. Per Claude chat
-/// and day the section keeps the chat's first line, every line whose `[state]` changes,
-/// and one latest line: when the last line of the chat is a plain progress tick (same state
-/// as the line before it, so neither first nor a state change) the new line replaces it.
-fn fold_entry(lines: &mut Vec<String>, from: usize, entry: String) {
-    let text = |l: &str| -> String { l.strip_prefix("- ").and_then(|r| r.split_once(' ')).map(|x| x.1.to_string()).unwrap_or_default() };
-    let new_text = text(&entry);
-    let mine: Vec<usize> = (from..lines.len()).filter(|&i| lines[i].starts_with("- ") && same_chat(&text(&lines[i]), &new_text)).collect();
-    if let [.., prev, last] = mine[..] {
-        if state_of(&text(&lines[prev])) == state_of(&text(&lines[last])) {
-            lines.remove(last);
-        }
-    }
-    lines.push(entry);
-}
-
-/// Write the new lines into `projects\<p>\digest\<yyyy-mm>.md`, each file read once and
-/// written once (temp file, then rename, so a reader never sees half a file). Returns the
-/// dedupe keys of the lines that reached disk. A digest that reaches its cap takes one
-/// last line saying so, and nothing after.
-fn write_digests(v: &Path, items: &[Line]) -> Vec<String> {
-    let mut files: HashMap<PathBuf, Digest> = HashMap::new();
-    let mut order = Vec::new();
-    let mut done = Vec::new();
-    for (project, at, text, key) in items {
-        let st = crate::time::local(*at);
-        let dir = v.join("projects").join(project).join("digest");
-        if std::fs::create_dir_all(&dir).is_err() {
-            continue;
-        }
-        let file = dir.join(format!("{:04}-{:02}.md", st.wYear, st.wMonth));
-        let day = format!("## {:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-        if !files.contains_key(&file) {
-            let existing = std::fs::read_to_string(&file).unwrap_or_default();
-            files.insert(file.clone(), Digest { lines: existing.lines().map(String::from).collect(), dirty: false, keys: Vec::new() });
-            order.push(file.clone());
-        }
-        let d = files.get_mut(&file).unwrap();
-        if d.size() >= DIGEST_FILE_CAP {
-            done.push(key.clone()); // full for this month: counted as handled, never retried
-            continue;
-        }
-        if d.lines.is_empty() {
-            d.lines.push("<!-- Written by Hive from what Claude and Codex already record. No AI involved. -->".into());
-            d.lines.push(format!("# {project}: {:04}-{:02}", st.wYear, st.wMonth));
-        }
-        let from = match d.lines.iter().rposition(|l| l.starts_with("## ")) {
-            Some(i) if d.lines[i] == day => i,
-            _ => {
-                d.lines.push(String::new());
-                d.lines.push(day);
-                d.lines.len() - 1
-            }
-        };
-        fold_entry(&mut d.lines, from, format!("- {:02}:{:02} {}", st.wHour, st.wMinute, clip(text, LINE_CHARS)));
-        if d.size() >= DIGEST_FILE_CAP {
-            d.lines.push("- (this month's digest is full; later lines are not kept)".into());
-        }
-        d.dirty = true;
-        d.keys.push(key.clone());
-    }
-    for file in order {
-        let d = &files[&file];
-        if !d.dirty {
-            continue;
-        }
-        let mut text = d.lines.join("\n");
-        text.push('\n');
-        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &file).is_ok() {
-            done.extend(d.keys.iter().cloned());
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-    done
-}
-
-/// What Claude Desktop says about each chat after a turn (its status summary).
-fn chat_records(cfg: &Config, st: &mut State, cutoff: u64, out: &mut Vec<Line>) {
-    let since_ms = if st.records_ms == 0 { cutoff * 1000 } else { st.records_ms };
-    for a in &cfg.accounts {
-        let root = crate::claude::data_dir(cfg, a).join("claude-code-sessions");
-        let files = std::fs::read_dir(&root).into_iter().flatten().flatten()
-            .flat_map(|acct| std::fs::read_dir(acct.path()).into_iter().flatten().flatten())
-            .flat_map(|org| std::fs::read_dir(org.path()).into_iter().flatten().flatten());
-        for e in files {
-            let p = e.path();
-            if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("local_")) {
-                continue;
-            }
-            let changed = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-            if changed <= since_ms {
-                continue;
-            }
-            let Ok(text) = std::fs::read(&p) else { continue };
-            let Ok(r) = serde_json::from_slice::<serde_json::Value>(&text) else { continue };
-            let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let Some(sum) = r.get("postTurnSummary") else { continue };
-            let detail = s(sum, "status_detail");
-            if detail.is_empty() {
-                continue;
-            }
-            let Some(project) = project_of(&s(&r, "cwd")) else { continue };
-            let at = r.get("lastActivityAt").and_then(|x| x.as_f64()).map_or(changed / 1000, |ms| (ms / 1000.0) as u64);
-            let id = s(&r, "sessionId");
-            let mark = match sum.get("summarizes_uuid").and_then(|x| x.as_str()) {
-                Some(u) => u.to_string(),
-                None => format!("{:x}", hash(&detail)),
-            };
-            let title = s(&r, "title");
-            // A chat about private material stays out, whatever its folder.
-            if private(&title) || private(&detail) {
-                continue;
-            }
-            let pr = r.get("prs").and_then(|x| x.as_array()).and_then(|v| v.iter().filter_map(|p| p.get("url").and_then(|u| u.as_str())).last()).map(|u| format!(" ([PR]({u}))")).unwrap_or_default();
-            let status = s(sum, "status_category");
-            let tag = if status.is_empty() || status == "completed" { String::new() } else { format!(" [{}]", status.replace('_', " ")) };
-            out.push((project, at, format!("{} · {}{tag}: {detail}{pr}", a.name, clip(&title, 60)), format!("r:{id}:{mark}")));
-        }
-    }
-}
-
-/// The last reply of each Codex thread, once per thread per harvest.
-fn codex_turns(cfg: &Config, st: &mut State, cutoff: u64, budget: &mut u64, out: &mut Vec<Line>) {
-    if !cfg.codex.enabled {
-        return;
-    }
-    let homes = std::iter::once(("Codex".to_string(), crate::codex::home(cfg))).chain(cfg.codex.accounts.iter().map(|a| (a.name.clone(), crate::codex::account_home(cfg, &a.name))));
-    for (name, home) in homes {
-        let mut files = Vec::new();
-        for sub in ["sessions", "archived_sessions"] {
-            jsonl_files(&home.join(sub), &mut files);
-        }
-        for (p, len, mtime) in files {
-            let key = p.to_string_lossy().to_string();
-            let from = st.offsets.get(&key).copied();
-            // Old threads are not read on the first run: start them at their end.
-            if from.is_none() && mtime < cutoff {
-                st.offsets.insert(key, len);
-                continue;
-            }
-            let from = from.unwrap_or(0);
-            let from = if len < from { 0 } else { from };
-            if len == from || *budget == 0 {
-                continue;
-            }
-            let Ok(mut f) = std::fs::File::open(&p) else { continue };
-            if f.seek(SeekFrom::Start(from)).is_err() {
-                continue;
-            }
-            let mut r = std::io::BufReader::with_capacity(1 << 20, f);
-            let mut pos = from;
-            let mut buf = Vec::new();
-            let mut last: Option<(u64, String)> = None;
-            loop {
-                buf.clear();
-                let Ok(n) = r.read_until(b'\n', &mut buf) else { break };
-                if n == 0 || buf.last() != Some(&b'\n') {
-                    break; // a line still being written: read it next time
-                }
-                pos += n as u64;
-                *budget = budget.saturating_sub(n as u64);
-                if *budget == 0 {
-                    break; // the rest waits for the next harvest
-                }
-                let has = |k: &[u8]| buf.windows(k.len()).any(|w| w == k);
-                if !has(b"\"turn_context\"") && !has(b"\"session_meta\"") && !has(b"\"task_complete\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
-                let payload = &v["payload"];
-                if let Some(c) = payload.get("cwd").and_then(|c| c.as_str()) {
-                    // A private folder is remembered only as private: its path is not kept.
-                    st.cwds.insert(key.clone(), if private(c) { PRIVATE.to_string() } else { c.to_string() });
-                }
-                if st.cwds.get(&key).is_some_and(|c| c == PRIVATE) {
-                    continue; // nothing from a private thread is read
-                }
-                if payload.get("type").and_then(|t| t.as_str()) == Some("task_complete") {
-                    let msg = payload.get("last_agent_message").and_then(|m| m.as_str()).unwrap_or("");
-                    if msg.trim().is_empty() || crate::events::background_reply(msg) || private(msg) {
-                        continue;
-                    }
-                    let at = v.get("timestamp").and_then(|t| t.as_str()).and_then(crate::stats::utc_secs).unwrap_or(mtime);
-                    last = Some((at, crate::events::card_text(msg, LINE_CHARS)));
-                }
-            }
-            st.offsets.insert(key.clone(), pos);
-            let Some((at, text)) = last else { continue };
-            if at < cutoff || text.is_empty() {
-                continue;
-            }
-            let Some(project) = st.cwds.get(&key).filter(|c| c.as_str() != PRIVATE).and_then(|c| project_of(c)) else { continue };
-            let thread = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            out.push((project, at, format!("{name}: {text}"), format!("c:{thread}:{at}")));
-        }
-    }
-    // Forget threads whose files are gone.
-    st.offsets.retain(|k, _| Path::new(k).exists());
-    st.cwds.retain(|k, _| st.offsets.contains_key(k));
-}
-
-/// The pending work in Claude's own summaries of long chats (written when a chat is
-/// compacted, so already paid for): its "Pending Tasks" and "Current Work" sections.
-fn claude_summaries(st: &mut State, cutoff: u64, budget: &mut u64, out: &mut Vec<Line>) {
-    let root = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(".claude").join("projects");
-    let mut files = Vec::new();
-    for dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        // Chats only: a helper agent's file (under subagents) repeats its parent's work.
-        for e in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "jsonl") {
-                if let Ok(m) = e.metadata() {
-                    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-                    files.push((p, m.len(), mtime));
-                }
-            }
-        }
-    }
-    for (p, len, mtime) in files {
-        let key = p.to_string_lossy().to_string();
-        let from = st.offsets.get(&key).copied();
-        if from.is_none() && mtime < cutoff {
-            st.offsets.insert(key, len);
-            continue;
-        }
-        let from = from.unwrap_or(0);
-        let from = if len < from { 0 } else { from };
-        if len == from || *budget == 0 {
-            continue;
-        }
-        let Ok(mut f) = std::fs::File::open(&p) else { continue };
-        if f.seek(SeekFrom::Start(from)).is_err() {
-            continue;
-        }
-        let mut r = std::io::BufReader::with_capacity(1 << 20, f);
-        let mut pos = from;
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let Ok(n) = r.read_until(b'\n', &mut buf) else { break };
-            if n == 0 || buf.last() != Some(&b'\n') {
-                break;
-            }
-            pos += n as u64;
-            *budget = budget.saturating_sub(n as u64);
-            if *budget == 0 {
-                break;
-            }
-            if !buf.windows(16).any(|w| w == b"isCompactSummary") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
-            if v.get("isCompactSummary").and_then(|b| b.as_bool()) != Some(true) {
-                continue;
-            }
-            let cwd = v.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
-            let Some(project) = project_of(cwd) else { continue };
-            let content = &v["message"]["content"];
-            let text = match content {
-                serde_json::Value::String(t) => t.clone(),
-                serde_json::Value::Array(a) => a.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n"),
-                _ => continue,
-            };
-            let Some(line) = pending_of(&text) else { continue };
-            if private(&line) {
-                continue;
-            }
-            let at = v.get("timestamp").and_then(|t| t.as_str()).and_then(crate::stats::utc_secs).unwrap_or(mtime);
-            let id = v.get("uuid").and_then(|u| u.as_str()).unwrap_or("");
-            out.push((project, at, format!("chat summary: {line}"), format!("s:{id}")));
-        }
-        st.offsets.insert(key, pos);
-    }
-}
-
-/// "pending: <...> | now: <...>" from a Claude chat summary's numbered sections.
-fn pending_of(summary: &str) -> Option<String> {
-    let section = |name: &str| -> Option<String> {
-        let start = summary.find(name)? + name.len();
-        let rest = &summary[start..];
-        let rest = rest.trim_start_matches([':', ' ', '\r', '\n', '*']);
-        // Up to the next numbered heading ("\n9. ") or the end.
-        let end = rest.match_indices('\n').find(|(i, _)| {
-            let after = &rest[i + 1..];
-            let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-            digits > 0 && after[digits..].starts_with(". ")
-        });
-        let body = end.map_or(rest, |(i, _)| &rest[..i]);
-        let t = clip(body, 120);
-        (!t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("none.")).then_some(t)
-    };
-    let pending = section("Pending Tasks");
-    let now = section("Current Work");
-    match (pending, now) {
-        (None, None) => None,
-        (p, n) => Some([p.map(|p| format!("pending: {p}")), n.map(|n| format!("now: {n}"))].into_iter().flatten().collect::<Vec<_>>().join(" | ")),
-    }
-}
-
-fn jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => jsonl_files(&p, out),
-            Ok(_) if p.extension().is_some_and(|x| x == "jsonl") => {
-                if let Ok(m) = e.metadata() {
-                    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-                    out.push((p, m.len(), mtime));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// New handoff notes (the handoff skill writes them to %USERPROFILE%\handoffs\<project>\).
-fn handoffs(cutoff: u64, out: &mut Vec<Line>) {
-    let root = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("handoffs");
-    for proj in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let folder = proj.file_name().to_string_lossy().to_string();
-        if private(&folder) {
-            continue;
-        }
-        for e in std::fs::read_dir(proj.path()).into_iter().flatten().flatten() {
-            let p = e.path();
-            if !p.extension().is_some_and(|x| x == "md") {
-                continue;
-            }
-            let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            if mtime < cutoff {
-                continue;
-            }
-            if private(&p.to_string_lossy()) {
-                continue;
-            }
-            let Some(project) = project_of(&folder).or_else(|| Some("general".into())) else { continue };
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let url = format!("file:///{}", p.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
-            out.push((project, mtime, format!("handoff written: [{name}]({url})"), format!("h:{}", p.to_string_lossy())));
-        }
-    }
-}
-
-fn hash(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
 }
 
 /// The day key the hook records use (yyyy-mm-dd, local time).
@@ -2008,18 +2019,6 @@ pub fn read_hooks() -> Hooks {
     std::fs::read(hooks_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn write_hooks(h: &Hooks) {
-    let path = hooks_path();
-    if path.parent().is_some_and(|d| d.exists()) {
-        if let Ok(t) = serde_json::to_vec(h) {
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
-    }
-}
-
 /// Which tool ran the hook: Codex's transcripts live under its `sessions` folder, and only
 /// Codex's prompt hook input has a `turn_id`.
 fn tool_of(input: &serde_json::Value) -> &'static str {
@@ -2040,23 +2039,19 @@ fn started_path() -> PathBuf {
 
 /// Mark a Codex thread as given the start text. False when it already was.
 fn mark_started(session: &str) -> bool {
-    let path = started_path();
-    let mut seen: HashMap<String, u64> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if seen.contains_key(session) {
-        return false;
-    }
-    let now = crate::time::now();
-    seen.insert(session.to_string(), now);
-    seen.retain(|_, at| now.saturating_sub(*at) < 14 * crate::time::DAY);
-    if path.parent().is_some_and(|d| d.exists()) {
-        if let Ok(t) = serde_json::to_vec(&seen) {
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+    let mut fresh = true;
+    // Under the lock: two hooks for one thread cannot both think they are first.
+    crate::fsutil::update_json_wait::<HashMap<String, u64>>(&started_path(), crate::fsutil::HOOK_WAIT, |seen| {
+        if seen.contains_key(session) {
+            fresh = false;
+            return false;
         }
-    }
-    true
+        let now = crate::time::now();
+        seen.insert(session.to_string(), now);
+        seen.retain(|_, at| now.saturating_sub(*at) < 14 * crate::time::DAY);
+        true
+    });
+    fresh
 }
 
 /// A Codex prompt that opens a new thread: the start text for its folder, else nothing.
@@ -2083,17 +2078,18 @@ fn record_start(input: &serde_json::Value, bytes: usize) {
         return; // run by hand, not by a hook
     }
     let now = crate::time::now();
-    let mut h = read_hooks();
     let tool = tool_of(input).to_string();
-    h.last_start.insert(tool.clone(), now);
-    let day = h.days.entry(ymd(now)).or_default().entry(tool).or_default();
-    day.0 += 1;
-    day.1 += bytes as u64;
-    while h.days.len() > 30 {
-        let first = h.days.keys().next().cloned().unwrap_or_default();
-        h.days.remove(&first);
-    }
-    write_hooks(&h);
+    crate::fsutil::update_json_wait::<Hooks>(&hooks_path(), crate::fsutil::HOOK_WAIT, |h| {
+        h.last_start.insert(tool.clone(), now);
+        let day = h.days.entry(ymd(now)).or_default().entry(tool).or_default();
+        day.0 += 1;
+        day.1 += bytes as u64;
+        while h.days.len() > 30 {
+            let first = h.days.keys().next().cloned().unwrap_or_default();
+            h.days.remove(&first);
+        }
+        true
+    });
 }
 
 fn record_prompt(input: &serde_json::Value, printed: usize) {
@@ -2101,15 +2097,20 @@ fn record_prompt(input: &serde_json::Value, printed: usize) {
         return; // run by hand, not by a hook
     }
     let now = crate::time::now();
-    let mut h = read_hooks();
-    if printed == 0 && now.saturating_sub(h.last_prompt) < 600 {
+    // Most prompts change nothing (at most one write per 10 minutes): skip the lock for them.
+    if printed == 0 && now.saturating_sub(read_hooks().last_prompt) < 600 {
         return;
     }
-    h.last_prompt = now;
-    if printed > 0 {
-        h.reminders += 1;
-    }
-    write_hooks(&h);
+    crate::fsutil::update_json_wait::<Hooks>(&hooks_path(), crate::fsutil::HOOK_WAIT, |h| {
+        if printed == 0 && now.saturating_sub(h.last_prompt) < 600 {
+            return false;
+        }
+        h.last_prompt = now;
+        if printed > 0 {
+            h.reminders += 1;
+        }
+        true
+    });
 }
 
 /// One project in the health view.
@@ -2122,7 +2123,6 @@ pub struct ProjectHealth {
     pub newest: u64,
     /// Bytes a chat starting in this project is given.
     pub start_bytes: usize,
-    pub digest_bytes: u64,
 }
 
 /// Everything the dashboard's Memory view shows.
@@ -2136,12 +2136,12 @@ pub struct Health {
     pub stale: usize,
     pub shared: usize,
     pub projects: Vec<ProjectHealth>,
-    /// Last 30 days, oldest first: (yyyy-mm-dd, digest lines added, notes changed).
-    pub days: Vec<(String, u32, u32)>,
-    /// Unix seconds: the last harvest and the last git commit (0: never).
-    pub harvest_at: u64,
+    /// Last 30 days, oldest first: (yyyy-mm-dd, notes changed).
+    pub days: Vec<(String, u32)>,
+    /// Unix seconds of the last git commit (0: never).
     pub commit_at: u64,
     pub hooks: Hooks,
+    pub on: HooksOn,
     /// Things worth a look, worst first.
     pub problems: Vec<String>,
     /// Every note, newest first, for the note browser.
@@ -2175,26 +2175,11 @@ pub fn notes() -> Vec<Note> {
 
 fn notes_at(v: &Path) -> Vec<Note> {
     let stale_before = ymd(crate::time::now().saturating_sub(STALE_DAYS * crate::time::DAY));
-    let mut out = Vec::new();
+    // Listing is quick; reading each file is not, so the reads are spread over threads (order kept).
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
     let mut folder = |dir: &Path, name: &str| {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if !p.is_file() || p.extension().map_or(true, |x| x != "md") || p.file_name().is_some_and(|n| n == "INDEX.md") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(&p) else { continue };
-            let (description, updated) = note_meta(&p).map_or_else(|| (String::new(), ymd(mtime_secs(&p))), |m| (m.1, m.2));
-            out.push(Note {
-                folder: name.to_string(),
-                name: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                stale: updated.as_str() < stale_before.as_str(),
-                changed: mtime_secs(&p),
-                // A quoted YAML line keeps its escapes (\"skills\"): show plain quotes.
-                description: description.replace("\\\"", "\""),
-                updated,
-                text: String::from_utf8_lossy(&raw).to_lowercase(),
-                path: p,
-            });
+            found.push((e.path(), name.to_string()));
         }
     };
     for e in std::fs::read_dir(v.join("projects")).into_iter().flatten().flatten() {
@@ -2203,6 +2188,27 @@ fn notes_at(v: &Path) -> Vec<Note> {
         }
     }
     folder(&v.join("shared"), "shared");
+    let mut out: Vec<Note> = par_map(&found, |(p, name)| {
+        if !p.is_file() || p.extension().map_or(true, |x| x != "md") || p.file_name().is_some_and(|n| n == "INDEX.md") {
+            return None;
+        }
+        let Ok(raw) = std::fs::read(p) else { return None };
+        let (description, updated) = note_meta(p).map_or_else(|| (String::new(), ymd(mtime_secs(p))), |m| (m.1, m.2));
+        Some(Note {
+            folder: name.to_string(),
+            name: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            stale: updated.as_str() < stale_before.as_str(),
+            changed: mtime_secs(p),
+            // A quoted YAML line keeps its escapes (\"skills\"): show plain quotes.
+            description: description.replace("\\\"", "\""),
+            updated,
+            text: String::from_utf8_lossy(&raw).to_lowercase(),
+            path: p.clone(),
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.changed.cmp(&a.changed)).then(a.name.cmp(&b.name)));
     out
 }
@@ -2324,27 +2330,53 @@ fn mtime_secs(p: &Path) -> u64 {
     std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
+/// Which memory hooks are installed. One that is switched off is not late.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct HooksOn {
+    pub claude: bool,
+    pub codex: bool,
+    pub prompt: bool,
+}
+
+fn hooks_on() -> HooksOn {
+    let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
+    let claude = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".claude").join("settings.json");
+    let cfg = crate::config::Config::load(&crate::config_path()).unwrap_or_default();
+    hooks_in(&read(claude), &read(crate::codex::home(&cfg).join("hooks.json")))
+}
+
+fn hooks_in(claude: &str, codex: &str) -> HooksOn {
+    HooksOn {
+        claude: claude.contains("--memory start"),
+        codex: codex.contains("--memory start"),
+        // `--prompt-hook` runs the same reminder together with the other prompt hooks.
+        prompt: claude.contains("--memory prompt") || claude.contains("--prompt-hook"),
+    }
+}
+
+/// An installed hook that has not run for longer than `limit` (or ever).
+fn hook_late(on: bool, last: Option<u64>, now: u64, limit: u64) -> bool {
+    on && last.is_none_or(|t| now.saturating_sub(t) > limit)
+}
+
 /// Read the vault for the health view (a worker thread: about 100 ms).
 pub fn health() -> Health {
     let v = vault();
     let now = crate::time::now();
-    let mut h = Health { cap_bytes: VAULT_CAP, hooks: read_hooks(), ..Default::default() };
+    let mut h = Health { cap_bytes: VAULT_CAP, hooks: read_hooks(), on: hooks_on(), ..Default::default() };
     if !v.exists() {
         h.problems.push(format!("The vault folder {} is missing.", v.display()));
         return h;
     }
     h.git_bytes = dir_size(&v.join(".git"));
     h.vault_bytes = dir_size(&v).saturating_sub(h.git_bytes);
-    h.harvest_at = mtime_secs(&state_path());
     h.commit_at = mtime_secs(&v.join(".git").join("logs").join("HEAD"));
     let week_ago = now.saturating_sub(7 * crate::time::DAY);
     let stale_before = ymd(now.saturating_sub(STALE_DAYS * crate::time::DAY));
     let first_day = ymd(now.saturating_sub(29 * crate::time::DAY));
     let mut changed: HashMap<String, u32> = HashMap::new();
-    let mut digest: HashMap<String, u32> = HashMap::new();
     let (mut blind, mut dupes, mut week) = (0usize, 0usize, 0usize);
     let mut cut_short = Vec::new();
-    let mut big_digest = Vec::new();
     let mut tally = |dir: &Path, name: &str| -> ProjectHealth {
         let mut ph = ProjectHealth { name: name.to_string(), ..Default::default() };
         let mut descs = HashSet::new();
@@ -2375,35 +2407,16 @@ pub fn health() -> Health {
                 None => blind += 1,
             }
         }
-        // Digest lines by day, from this month's and last month's files.
-        for e in std::fs::read_dir(dir.join("digest")).into_iter().flatten().flatten() {
-            let size = e.metadata().map_or(0, |m| m.len());
-            ph.digest_bytes += size;
-            if size > DIGEST_FILE_CAP * 8 / 10 {
-                big_digest.push(format!("{name}\\digest\\{}", e.file_name().to_string_lossy()));
-            }
-            let stem = e.file_name().to_string_lossy().trim_end_matches(".md").to_string();
-            if stem.as_str() < &first_day[..7] {
-                continue;
-            }
-            let mut day = String::new();
-            for l in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
-                if let Some(d) = l.strip_prefix("## ") {
-                    day = d.trim().to_string();
-                } else if l.starts_with("- ") && day >= first_day {
-                    *digest.entry(day.clone()).or_default() += 1;
-                }
-            }
-        }
         ph
     };
     for e in std::fs::read_dir(v.join("projects")).into_iter().flatten().flatten() {
         if e.path().is_dir() {
             let name = e.file_name().to_string_lossy().to_string();
             let mut ph = tally(&e.path(), &name);
-            if ph.notes > 0 || ph.digest_bytes > 0 {
-                ph.start_bytes = start_for(&name).len();
-                if ph.start_bytes > START_BYTES {
+            if ph.notes > 0 {
+                let start = start_for(&v, &name, START_BYTES);
+                ph.start_bytes = start.len();
+                if start.ends_with(CUT_SHORT) {
                     cut_short.push(name.clone());
                 }
                 h.projects.push(ph);
@@ -2418,25 +2431,22 @@ pub fn health() -> Health {
     h.projects.sort_by(|a, b| b.notes.cmp(&a.notes).then(a.name.cmp(&b.name)));
     for i in (0..30).rev() {
         let d = ymd(now.saturating_sub(i * crate::time::DAY));
-        let (a, c) = (digest.get(&d).copied().unwrap_or(0), changed.get(&d).copied().unwrap_or(0));
-        h.days.push((d, a, c));
+        let n = changed.get(&d).copied().unwrap_or(0);
+        h.days.push((d, n));
     }
     // What needs a look, worst first.
     let ago = |t: u64| now.saturating_sub(t);
     if h.vault_bytes > VAULT_CAP * 8 / 10 {
         h.problems.push(format!("The vault is {} MB, near its {} MB limit.", h.vault_bytes >> 20, VAULT_CAP >> 20));
     }
-    if h.harvest_at == 0 || ago(h.harvest_at) > 2 * 3600 {
-        h.problems.push("Harvest hasn't run in 2 hours (should be every 30 min).".into());
+    if ago(h.commit_at) > 2 * crate::time::DAY {
+        h.problems.push("The vault wasn't saved to its git history in 2 days (should be daily).".into());
     }
-    if h.hooks.last_start.get("claude").map_or(true, |t| ago(*t) > crate::time::DAY) {
+    if hook_late(h.on.claude, h.hooks.last_start.get("claude").copied(), now, crate::time::DAY) {
         h.problems.push("No Claude chat got memory in a day: check its hook.".into());
     }
-    if h.hooks.last_start.get("codex").map_or(true, |t| ago(*t) > 3 * crate::time::DAY) {
+    if hook_late(h.on.codex, h.hooks.last_start.get("codex").copied(), now, 3 * crate::time::DAY) {
         h.problems.push("No Codex chat got memory in 3 days: /hooks in codex.".into());
-    }
-    if !big_digest.is_empty() {
-        h.problems.push(format!("Digest near its 512 KB cap: {}.", big_digest.join(", ")));
     }
     if !cut_short.is_empty() {
         h.problems.push(format!("Start text cut short: {}.", cut_short.join(", ")));
@@ -2457,6 +2467,25 @@ pub fn health() -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_hooks_are_found_under_both_names() {
+        let on = |c: &str, x: &str| { let h = hooks_in(c, x); (h.claude, h.codex, h.prompt) };
+        assert_eq!(on("", ""), (false, false, false));
+        assert_eq!(on("Hive.exe --memory start", "Hive.exe --memory start"), (true, true, false));
+        assert_eq!(on("Hive.exe --memory prompt", ""), (false, false, true));
+        assert_eq!(on("Hive.exe --prompt-hook", ""), (false, false, true));
+    }
+
+    #[test]
+    fn a_hook_that_is_switched_off_is_never_late() {
+        let day = crate::time::DAY;
+        assert!(!hook_late(false, None, 10 * day, day), "off and never ran");
+        assert!(!hook_late(false, Some(day), 10 * day, day), "off and old");
+        assert!(hook_late(true, Some(day), 10 * day, day));
+        assert!(hook_late(true, None, 10 * day, day));
+        assert!(!hook_late(true, Some(10 * day - 5), 10 * day, day));
+    }
 
     #[test]
     fn keep_sets_the_updated_line_and_reading_skips_the_frontmatter() {
@@ -2521,14 +2550,6 @@ mod tests {
         assert_eq!(remind_level(900 << 20, 3), None, "three times at most");
     }
 
-    #[test]
-    fn pending_work_is_read_from_a_chat_summary() {
-        let s = "Summary:\n1. Primary Request: build it\n7. Pending Tasks:\n- Alex to run Tidy up\n8. Current Work:\nThe rename was verified.\n9. Optional Next Step: none";
-        assert_eq!(pending_of(s).as_deref(), Some("pending: - Alex to run Tidy up | now: The rename was verified."));
-        assert_eq!(pending_of("7. Pending Tasks: None\n8. Current Work: none."), None);
-        assert_eq!(pending_of("nothing here"), None);
-    }
-
     fn hit(score: usize, note: bool, mtime: u64, line_no: usize, chat: Option<&str>) -> Hit {
         Hit { score, dead: false, note, mine: false, mtime, line_no, chat: chat.map(String::from), text: format!("{note}{line_no}"), path: PathBuf::new(), links: Vec::new() }
     }
@@ -2561,8 +2582,8 @@ mod tests {
 
     #[test]
     fn a_chat_is_the_account_and_title_without_the_state_tag() {
-        assert_eq!(chat_key("- 19:07 Other · AS W5: importer [review ready]: waiting on x: y").as_deref(), Some("other · as w5: importer"));
-        assert_eq!(chat_key("- 20:27 Other · AS W5: importer [working]: next").as_deref(), Some("other · as w5: importer"));
+        assert_eq!(chat_key("- 19:07 Other · App W1: importer [review ready]: waiting on x: y").as_deref(), Some("other · app w1: importer"));
+        assert_eq!(chat_key("- 20:27 Other · App W1: importer [working]: next").as_deref(), Some("other · app w1: importer"));
         assert_eq!(chat_key("- 08:01 Team · Fix login: all green").as_deref(), Some("team · fix login"));
         assert_eq!(chat_key("# heading"), None);
         assert_eq!(chat_key("- (this month's digest is full)"), None);
@@ -2573,193 +2594,226 @@ mod tests {
         PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(format!(".hive-dig-{tag}-{}", std::process::id()))
     }
 
-    /// 2025-10-09 about 11:00 UTC, so a few minutes stay inside one local day.
-    const T0: u64 = 1_760_000_000 + 7_200;
-
-    fn item(at: u64, text: &str, key: &str) -> Line {
-        ("p".into(), at, text.into(), key.into())
-    }
-
-    fn digest_text(v: &Path, at: u64) -> String {
-        let st = crate::time::local(at);
-        std::fs::read_to_string(v.join("projects").join("p").join("digest").join(format!("{:04}-{:02}.md", st.wYear, st.wMonth))).unwrap_or_default()
-    }
-
-    fn chat_lines(text: &str) -> Vec<&str> {
-        text.lines().filter(|l| l.starts_with("- ")).collect()
-    }
-
-    #[test]
-    fn ten_ticks_of_one_chat_keep_first_state_changes_and_one_latest_line() {
-        let v = scratch_vault("ticks");
-        let states = ["", "", "", "", " [review ready]", " [review ready]", " [review ready]", " [blocked]", " [blocked]", " [blocked]"];
-        // One harvest per tick, as the 30-minute harvests would run.
-        for (i, st) in states.iter().enumerate() {
-            let at = T0 + 60 * i as u64;
-            write_digests(&v, &[item(at, &format!("Acct · W5: job{st}: tick {i}"), &format!("k{i}"))]);
-        }
-        let text = digest_text(&v, T0);
-        let l = chat_lines(&text);
-        // first (0), then tick 3 is the latest of "none"... states: 0 first; 4 changes; 7 changes; 9 latest.
-        assert_eq!(l.len(), 4, "{text}");
-        assert!(l[0].contains("tick 0") && l[1].contains("tick 4") && l[2].contains("tick 7") && l[3].contains("tick 9"), "{text}");
-        assert_eq!(text.matches("## ").count(), 1);
-        let _ = std::fs::remove_dir_all(&v);
-    }
-
-    #[test]
-    fn a_stable_chat_is_two_lines_a_day_and_the_latest_is_replaced_not_appended() {
-        let v = scratch_vault("stable");
-        for i in 0..8u64 {
-            write_digests(&v, &[item(T0 + 60 * i, &format!("Acct · W5 [working]: tick {i}"), &format!("k{i}"))]);
-        }
-        let text = digest_text(&v, T0);
-        let l = chat_lines(&text);
-        assert_eq!(l.len(), 2, "{text}");
-        assert!(l[0].contains("tick 0") && l[1].contains("tick 7"), "{text}");
-        let _ = std::fs::remove_dir_all(&v);
-    }
-
-    #[test]
-    fn one_harvest_with_many_lines_folds_the_same_way_and_chats_stay_apart() {
-        let v = scratch_vault("batch");
-        let mut items = Vec::new();
-        for i in 0..6u64 {
-            items.push(item(T0 + 60 * i, &format!("Acct · A [working]: a{i}"), &format!("a{i}")));
-            items.push(item(T0 + 60 * i + 30, &format!("Acct · B [working]: b{i}"), &format!("b{i}")));
-        }
-        items.push(item(T0 + 600, "chat summary: not a chat", "s1"));
-        items.push(item(T0 + 601, "chat summary: not a chat either", "s2"));
-        let kept = write_digests(&v, &items);
-        assert_eq!(kept.len(), items.len());
-        let text = digest_text(&v, T0);
-        let l = chat_lines(&text);
-        assert_eq!(l.len(), 2 + 2 + 2, "{text}"); // A: first+latest, B: first+latest, 2 non-chat lines kept
-        assert!(text.contains("a5") && text.contains("b5") && text.contains("a0") && text.contains("b0") && !text.contains("a3"), "{text}");
-        let _ = std::fs::remove_dir_all(&v);
-    }
-
-    #[test]
-    fn an_untagged_line_belongs_to_the_tagged_chat_it_names() {
-        assert!(same_chat("Other · AS W10: HD terrain [review ready]: x", "Other · AS W10: recipes validated"));
-        assert!(!same_chat("Other · AS W1 [working]: x", "Other · AS W10: y"));
-        assert!(!same_chat("Codex: a", "Codex: b"));
-        assert_eq!(state_of("Other · W [review ready]: x"), "review ready");
-        assert_eq!(state_of("Other · W: x"), "");
-    }
-
-    #[test]
-    fn a_new_day_starts_fresh_with_its_own_first_line() {
-        let v = scratch_vault("days");
-        for i in 0..4u64 {
-            write_digests(&v, &[item(T0 + 60 * i, &format!("Acct · W5 [working]: d1 tick {i}"), &format!("x{i}"))]);
-        }
-        let next = T0 + 86_400;
-        for i in 0..4u64 {
-            write_digests(&v, &[item(next + 60 * i, &format!("Acct · W5 [working]: d2 tick {i}"), &format!("y{i}"))]);
-        }
-        let text = digest_text(&v, T0);
-        let l = chat_lines(&text);
-        assert_eq!(l.len(), 4, "{text}");
-        assert!(l[0].contains("d1 tick 0") && l[1].contains("d1 tick 3") && l[2].contains("d2 tick 0") && l[3].contains("d2 tick 3"), "{text}");
-        assert_eq!(text.matches("\n## ").count(), 2);
-        let _ = std::fs::remove_dir_all(&v);
-    }
-
-    #[test]
-    fn the_same_lines_written_twice_do_not_duplicate_or_lose_anything() {
-        let v = scratch_vault("twice");
-        let items = [item(T0, "Acct · W5 [working]: one", "k1"), item(T0 + 60, "Acct · W5 [working]: two", "k2")];
-        write_digests(&v, &items[..1]);
-        write_digests(&v, &items[1..]);
-        let one = digest_text(&v, T0);
-        // The harvest's seen-list stops a second run from re-adding k1 and k2.
-        let st: HashSet<String> = ["k1".to_string(), "k2".to_string()].into();
-        let rest: Vec<Line> = items.iter().filter(|l| !st.contains(&l.3)).cloned().collect();
-        write_digests(&v, &rest);
-        assert_eq!(digest_text(&v, T0), one);
-        assert_eq!(chat_lines(&one).len(), 2);
-        // No temp file is left behind.
-        let dir = v.join("projects").join("p").join("digest");
-        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| e.file_name().to_string_lossy().ends_with(".md")));
-        let _ = std::fs::remove_dir_all(&v);
-    }
-
     #[test]
     fn a_second_harvest_cannot_take_the_lock_while_the_first_holds_it() {
         let v = scratch_vault("lock");
         std::fs::create_dir_all(&v).unwrap();
         let lock = v.join("harvest.lock");
-        assert!(take_lock(&lock));
-        assert!(!take_lock(&lock));
-        let _ = std::fs::remove_file(&lock);
-        assert!(take_lock(&lock));
+        let first = take_lock(&lock);
+        assert!(first.is_some());
+        assert!(take_lock(&lock).is_none());
+        drop(first);
+        assert!(take_lock(&lock).is_some());
         let _ = std::fs::remove_dir_all(&v);
     }
 
-    /// AC2 replay (run by hand): `HIVE_REPLAY_SRC` is a real digest file, `HIVE_REPLAY_DAY` a
-    /// `yyyy-mm-dd` day in it (must be the day before today), `HIVE_REPLAY_OUT` a scratch vault.
     #[test]
-    #[ignore]
-    fn replay_a_real_day_into_a_scratch_vault() {
-        let (src, day, out) = (std::env::var("HIVE_REPLAY_SRC").unwrap(), std::env::var("HIVE_REPLAY_DAY").unwrap(), PathBuf::from(std::env::var("HIVE_REPLAY_OUT").unwrap()));
-        let now = crate::time::now();
-        let t = crate::time::local(now);
-        let midnight_today = now - (t.wHour as u64 * 3600 + t.wMinute as u64 * 60 + t.wSecond as u64);
-        assert_eq!(ymd(midnight_today - 43_200), day, "the replay day must be yesterday");
-        let midnight = midnight_today - 86_400;
-        let text = std::fs::read_to_string(src).unwrap();
-        let mut in_day = false;
-        let mut items: Vec<Line> = Vec::new();
-        for (i, l) in text.lines().enumerate() {
-            if l.starts_with("## ") {
-                in_day = l == format!("## {day}");
-            } else if in_day && l.starts_with("- ") {
-                let (clock, rest) = l[2..].split_once(' ').unwrap();
-                let (h, m) = clock.split_once(':').unwrap();
-                let at = midnight + h.parse::<u64>().unwrap() * 3600 + m.parse::<u64>().unwrap() * 60;
-                items.push(("replay".into(), at, rest.to_string(), format!("k{i}")));
-            }
+    fn notes_of_one_day_are_indexed_newest_file_first() {
+        let dir = scratch_vault("sameday");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            let f = dir.join(format!("{name}.md"));
+            std::fs::write(&f, format!("---\ndescription: {name}\nupdated: 2026-10-20\n---\n")).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_760_000_000 + 60 * i as u64);
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(at).unwrap();
         }
-        // One harvest per half hour, as the tray runs them.
-        let mut kept = 0;
-        for chunk in items.chunk_by(|a, b| (a.1 - midnight) / 1800 == (b.1 - midnight) / 1800) {
-            kept += write_digests(&out, chunk).len();
-        }
-        let after = std::fs::read_to_string(out.join("projects").join("replay").join("digest").join(format!("{}.md", &day[..7]))).unwrap();
-        let count = |t: &str| {
-            let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-            for l in t.lines().filter(|l| l.starts_with("- ")) {
-                *m.entry(chat_key(l).unwrap_or_else(|| "(no chat)".into())).or_default() += 1;
-            }
-            m
-        };
-        let before = count(&items.iter().map(|i| format!("- 00:00 {}\n", i.2)).collect::<String>());
-        let after_n = count(&after);
-        let mut report = format!("lines before {} after {} (kept {kept})\n", items.len(), after_n.values().sum::<usize>());
-        for (k, b) in &before {
-            report.push_str(&format!("{b:>3} -> {:>3}  {k}\n", after_n.get(k).copied().unwrap_or(0)));
-        }
-        std::fs::write(out.join("replay-report.txt"), report).unwrap();
+        let lines = rebuild_index(&dir, 2);
+        assert!(lines[0].contains("[[c]]") && lines[1].contains("[[b]]"), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stemmed(text: &str) -> Vec<String> {
+        let mut v = Vec::new();
+        each_word(text, |w| v.push(w.to_string()));
+        v
     }
 
     #[test]
-    fn digests_stop_at_their_cap_with_one_closing_line() {
-        let v = scratch_vault("cap");
-        let file = v.join("projects").join("p").join("digest");
-        write_digests(&v, &[item(T0, "first", "k0")]);
-        let path = std::fs::read_dir(&file).unwrap().flatten().next().unwrap().path();
-        let pad = "x".repeat((DIGEST_FILE_CAP - 400) as usize);
-        let mut t = std::fs::read_to_string(&path).unwrap();
-        t.push_str(&format!("<!-- {pad} -->\n"));
-        std::fs::write(&path, t).unwrap();
-        let big = "y".repeat(LINE_CHARS);
-        let items: Vec<Line> = (1..8u64).map(|i| item(T0 + i, &format!("{big}{i}"), &format!("k{i}"))).collect();
-        let kept = write_digests(&v, &items);
-        assert_eq!(kept.len(), 7);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("digest is full").count(), 1, "full marker once");
-        assert!(text.contains("first") && !text.contains(&format!("{big}7")));
+    fn word_forms_meet_and_filler_words_do_not_count() {
+        assert_eq!(stemmed("uploads uploading uploaded"), ["upload"; 3]);
+        assert_eq!(stemmed("How do I stop the notes?"), ["stop", "not"]);
+        assert_eq!(stemmed("policies stopped class colour PMax"), ["policy", "stop", "class", "color", "performanc", "max"]);
+        assert_eq!(stemmed("Größe 2026年"), ["größ", "2026年"]);
+        assert!(Query::new("a  ").is_none());
+        // Only filler words: searched as they are, not refused.
+        assert_eq!(Query::new("how to").unwrap().words, ["how"]);
+    }
+
+    #[test]
+    fn a_note_is_found_by_words_spread_over_its_lines() {
+        let v = scratch_vault("spread");
+        for i in 0..20 {
+            put_note(&v, &format!("projects\\app\\filler-{i}.md"), "", "2026-10-20", "the upload was fine and the server was fine too");
+        }
+        put_note(&v, "projects\\app\\target.md", "", "2026-10-01", "Upload once.\n\nThe quota is per project.\n\nRetrying makes the server angry.");
+        let (out, shown) = search_at(&v, "why does the server refuse retries over quota", None, false);
+        assert!(out.starts_with("- projects\\app\\target.md:"), "{out}");
+        assert_eq!(shown[0], "projects\\app\\target.md");
+        // One entry per note, showing the line that says most.
+        assert_eq!(out.matches("target.md:").count(), 1, "{out}");
+        assert!(out.lines().next().unwrap().contains("Retrying makes the server"), "{out}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn counting_words_gives_the_same_answer_as_reading_each_one() {
+        let text = "PMax and TT: Uploads, uploading; the colours of a Größe 2026年 — it's x86_64 caf\u{e9} stopped\nwhich SHOULD Would policies passes a b1 é naïve–dash TT-pmax colour's ";
+        let q = Query::new("pmax tiktok upload colour größe 2026年 stop policy pass naïve x86 performance café").unwrap();
+        for t in [text.to_string(), text.repeat(3), String::new(), "x".into(), "é".into()] {
+            let (mut n, mut slow) = (0, vec![0; q.stems.len()]);
+            each_word(&t, |w| {
+                n += 1;
+                if let Some(k) = q.stems.iter().position(|s| s == w) {
+                    slow[k] += 1;
+                }
+            });
+            let mut fast = vec![0; q.stems.len()];
+            assert_eq!(count_words(&t, &q.stems, &first_bytes(&q.stems), |k| fast[k] += 1), n, "{t}");
+            assert_eq!(fast, slow, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_shared_rule_wins_a_near_tie_with_another_projects_note() {
+        let v = scratch_vault("sharedtie");
+        put_note(&v, "projects\\other\\a-rule.md", "", "2026-10-20", "coordinators open every chat themselves");
+        put_note(&v, "shared\\b-rule.md", "", "2026-10-20", "coordinators open every chat themselves");
+        assert_eq!(search_at(&v, "coordinator chat", Some("app"), false).1[0], "shared\\b-rule.md");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_search_reads_every_note_but_the_put_away_ones() {
+        let v = scratch_vault("searchfiles");
+        for rel in ["a.md", "INDEX.md", ".hive\\h.md", "shared\\b.md", "projects\\p\\c.md", "projects\\p\\deep\\er\\d.md", "projects\\p\\digest\\e.md", "projects\\p\\Cold\\f.md", "archive\\x\\g.md", "_archive\\h.md", "shared\\cold-start.md"] {
+            put_note(&v, rel, "", "2026-10-20", "body");
+        }
+        let names = |all| search_files(&v, all).iter().map(|(p, _)| rel_of(&v, p)).collect::<Vec<_>>();
+        assert_eq!(names(false), ["a.md", "projects\\p\\c.md", "projects\\p\\deep\\er\\d.md", "shared\\b.md", "shared\\cold-start.md"]);
+        let mut every = Vec::new();
+        md_files(&v, &mut every);
+        every.sort_unstable();
+        assert_eq!(search_files(&v, true), every);
+        assert_eq!(every.len(), 9);
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn put_away_notes_are_searched_only_with_all() {
+        let v = scratch_vault("cold");
+        put_note(&v, "projects\\app\\live.md", "", "2026-10-20", "the walrus moved");
+        for rel in ["projects\\app\\cold\\a.md", "shared\\cold\\b.md", "projects\\app\\cold\\deep\\c.md", "archive\\d.md", "_archive\\x\\e.md", "projects\\app\\_archive\\f.md", "projects\\app\\digest\\2026-10.md"] {
+            put_note(&v, rel, "", "2026-10-20", "the walrus moved");
+        }
+        // A note that is only named after one of them, and a to-do list, stay in.
+        put_note(&v, "shared\\cold-start.md", "", "2026-10-20", "the walrus moved");
+        put_note(&v, "working\\app\\todo.md", "", "2026-10-20", "- [ ] feed the walrus that moved");
+        let (out, shown) = search_at(&v, "walrus moved", None, false);
+        assert_eq!(out.lines().filter(|l| l.starts_with("- ")).count(), 3, "{out}");
+        assert!(out.contains("live.md") && out.contains("cold-start.md") && out.contains("todo.md"), "{out}");
+        assert!(shown.iter().all(|r| !is_cold(r)), "{shown:?}");
+        let (out, _) = search_at(&v, "walrus moved", None, true);
+        for want in ["cold\\a.md", "cold\\b.md", "deep\\c.md", "archive\\d.md", "f.md", "digest\\2026-10.md"] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        // Only put-away notes hold it: the search says where else to look.
+        put_note(&v, "projects\\app\\cold\\g.md", "", "2026-10-20", "the numbat slept");
+        assert!(search_at(&v, "numbat", None, false).0.contains("search --all"));
+        assert!(search_at(&v, "numbat", None, true).0.contains("g.md"));
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn a_newer_note_wins_a_near_tie_but_not_a_better_match_or_a_dead_end() {
+        let v = scratch_vault("newer");
+        let age = |rel: &str, days: u64| {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * crate::time::DAY);
+            std::fs::File::options().write(true).open(v.join(rel)).unwrap().set_modified(at).unwrap();
+        };
+        // The older note is a word shorter, so by words alone it is a hair ahead.
+        let pad = "timetable for passengers and crew. ".repeat(12);
+        put_note(&v, "projects\\app\\a-old.md", "", "2026-10-01", &format!("the ferry leaves from pier nine at noon daily. {pad}"));
+        put_note(&v, "projects\\app\\b-new.md", "", "2026-12-01", &format!("the ferry leaves from pier four at noon daily now. {pad}"));
+        put_note(&v, "projects\\app\\c-old-best.md", "", "2026-10-01", "ferry pier noon strike");
+        age("projects\\app\\a-old.md", 90);
+        age("projects\\app\\c-old-best.md", 90);
+        let (out, _) = search_at(&v, "ferry pier noon", Some("app"), false);
+        let at = |n: &str| out.find(n).unwrap_or(usize::MAX);
+        assert!(at("b-new.md") < at("a-old.md"), "{out}");
+        assert!(search_at(&v, "ferry strike", Some("app"), false).0.starts_with("- projects\\app\\c-old-best.md"));
+        put_note(&v, "projects\\app\\d-dead.md", "type: dead-end\n", "2026-10-01", &format!("the ferry leaves from pier four at noon daily now. {pad}"));
+        age("projects\\app\\d-dead.md", 300);
+        put_note(&v, "projects\\app\\c-old-best.md", "", "2026-10-01", "gone");
+        assert!(search_at(&v, "ferry pier noon", Some("app"), false).0.starts_with("- Dead end: projects\\app\\d-dead.md"));
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn the_vault_is_committed_once_a_day_and_no_digest_is_written() {
+        let v = scratch_vault("day");
+        put_note(&v, "projects\\app\\n.md", "", "2026-10-20", "one");
+        std::fs::create_dir_all(v.join(".hive")).unwrap();
+        std::fs::write(v.join(".hive\\harvest.json"), r#"{"records_ms":7,"offsets":{"x":9},"seen":["k"],"committed":"2026-10-19"}"#).unwrap();
+        let log = || {
+            let o = std::process::Command::new("git").args(["log", "--format=%s"]).current_dir(&v).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert!(save_day_at(&v, "2026-10-20"));
+        assert_eq!(log(), "memory 2026-10-20");
+        put_note(&v, "projects\\app\\n.md", "", "2026-10-20", "two");
+        assert!(!save_day_at(&v, "2026-10-20"), "once a day");
+        assert!(save_day_at(&v, "2026-10-21"));
+        assert_eq!(log(), "memory 2026-10-21\nmemory 2026-10-20");
+        assert!(!v.join("projects\\app\\digest").exists());
+        // An older Hive's reading positions are still there.
+        let st: serde_json::Value = serde_json::from_slice(&std::fs::read(v.join(".hive\\harvest.json")).unwrap()).unwrap();
+        assert_eq!(st, serde_json::json!({"records_ms": 7, "offsets": {"x": 9}, "seen": ["k"], "committed": "2026-10-21"}));
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn the_start_text_fits_4_kb_with_short_lines() {
+        let v = scratch_vault("start");
+        for i in 0..40 {
+            for dir in ["projects\\app", "shared"] {
+                let f = v.join(dir).join(format!("a-note-with-quite-a-long-name-{i:02}{}.md", if i % 9 == 0 { "-and-then-a-lot-more-words-in-it-than-anyone-should-use-in-a-name-at-all-really" } else { "" }));
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, format!("---\ndescription: {}\nupdated: 2026-0{}-10\n---\nbody\n", "größere wörter here ".repeat(12), 1 + i % 9)).unwrap();
+            }
+        }
+        std::fs::create_dir_all(v.join("working\\app")).unwrap();
+        for i in 0..9 {
+            std::fs::write(v.join(format!("working\\app\\list-{i}.md")), "x").unwrap();
+        }
+        for cap in [START_BYTES, 3000, 700] {
+            let out = start_for(&v, "app", cap);
+            assert!(out.len() <= cap && out.len() <= 4096, "{cap}: {}", out.len());
+            assert!(out.lines().filter(|l| l.starts_with("- ")).all(|l| l.chars().count() < 110), "{out}");
+        }
+        let out = start_for(&v, "app", START_BYTES);
+        assert!(out.contains("Shared (shared\\):") && out.contains("To-do lists") && out.contains("older notes (search them)"), "{out}");
+        assert!(out.contains("(old: verify)") && !out.contains("digest"), "{out}");
+        let _ = std::fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn digest_lines_keep_a_slot_and_the_caps_hold() {
+        let v = scratch_vault("slots");
+        for i in 0..30 {
+            put_note(&v, &format!("projects\\app\\n{i}.md"), "", "2026-10-20", &format!("the walrus {}", "pads ".repeat(80)));
+        }
+        std::fs::create_dir_all(v.join("projects\\p\\digest")).unwrap();
+        std::fs::write(v.join("projects\\p\\digest\\2026-10.md"), "- 09:00 Acct · W5 [working]: walrus fed\n").unwrap();
+        let (out, _) = search_at(&v, "walrus", None, false);
+        assert_eq!(out.lines().filter(|l| l.starts_with("- ")).count(), SEARCH_LINES, "{out}");
+        assert!(!out.contains("walrus fed") && out.contains("(30 matches") && out.len() < 1500, "{out}");
+        let (out, _) = search_at(&v, "walrus", None, true);
+        assert_eq!(out.lines().filter(|l| l.starts_with("- ")).count(), SEARCH_LINES_ALL, "{out}");
+        assert!(out.contains("walrus fed") && out.contains("(31 matches") && out.len() < SEARCH_BYTES + 100, "{out}");
+        // Part of a word is no whole word of any note: note lines are matched instead,
+        // ranked together with the digest's line (30 + 1), so no slot is kept.
+        let (out, _) = search_at(&v, "walr", None, true);
+        assert!(out.contains("projects\\app\\n") && out.contains("(31 matches"), "{out}");
         let _ = std::fs::remove_dir_all(&v);
     }
 
@@ -2767,10 +2821,10 @@ mod tests {
     fn projects_are_named_after_their_folder_and_throwaway_folders_share_general() {
         // Not under Temp or AppData: those have rules of their own.
         let dir = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(format!(".hive-mem-test-{}", std::process::id()));
-        let repo = dir.join("Honey Glade");
+        let repo = dir.join("Sample Repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        assert_eq!(project_of(&repo.join("src").to_string_lossy()).as_deref(), Some("honey-glade"));
+        assert_eq!(project_of(&repo.join("src").to_string_lossy()).as_deref(), Some("sample-repo"));
         let scratch = dir.join("scratch-2026-10-16-abc123");
         std::fs::create_dir_all(&scratch).unwrap();
         assert_eq!(project_of(&scratch.to_string_lossy()).as_deref(), Some("general"));
@@ -2779,6 +2833,13 @@ mod tests {
         assert_eq!(project_of(&dated.to_string_lossy()).as_deref(), Some("general"));
         assert_eq!(project_of("C:\\Users\\x\\Private Notes\\notes"), None, "private folders are never used");
         assert_eq!(project_of(""), None);
+        // A projects folder: its first folder names the project, however deep the chat is.
+        assert_eq!(project_of(r"A:\dev\zz-nogit\scripts").as_deref(), Some("zz-nogit"));
+        assert_eq!(project_of(r"A:\dev").as_deref(), Some("general"));
+        assert_eq!(project_of(r"A:\Temp\claude\s\id123\scratchpad").as_deref(), Some("general"));
+        assert_eq!(project_of(r"F:\dev\zz-hive-test\art\concepts").as_deref(), Some("zz-hive-test"));
+        assert_eq!(project_of(r"F:\dev\zz-hive-test-wt\branch").as_deref(), Some("zz-hive-test"));
+        assert_eq!(project_of(r"F:\dev").as_deref(), Some("general"));
         let home = std::env::var("USERPROFILE").unwrap();
         // A projects folder: its first folder names the project, however deep the chat is.
         assert_eq!(project_of(&format!(r"{home}\dev\zz-hive-test\art\concepts")).as_deref(), Some("zz-hive-test"));
@@ -2845,6 +2906,25 @@ updated: 2026年10月16日
         let _ = std::fs::remove_dir_all(&spaced);
         // A drive that isn't there says nothing.
         assert!(!path_missing("Q:\\not\\connected.txt") || Path::new("Q:\\").exists());
+    }
+
+    #[test]
+    fn a_spaced_folder_with_a_pattern_tail_is_not_a_dead_path() {
+        let base = std::env::temp_dir().join(format!("hive-notes part 2-{}", std::process::id()));
+        // As on disk: the checkout holds the build folder the pattern points into.
+        std::fs::create_dir_all(base.join("build")).unwrap();
+        let b = base.display().to_string();
+        let gone = std::env::temp_dir().join(format!("hive-gone spaced {}", std::process::id())).display().to_string();
+        let text = format!(
+            "---\ndescription: Sample App build/capture gotchas: cargo test does not rebuild the exe, live checkout is {b}\nupdated: 2026-12-09\n---\n\
+             - Live checkout moved to `{b}` (worktrees under it, build caches in `{b}\\build\\target-*`). The old `C:\\Old\\Sample App` is the previous main checkout; the tool cwd resets there, so use absolute paths.\n\
+             - Also see `{gone}` and `{gone}\\build\\target-*` for caches.\n"
+        );
+        let found = paths_in(&text);
+        let missing: Vec<&String> = found.iter().filter(|p| path_missing(p)).collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!missing.iter().any(|p| p.contains("hive-notes")), "{found:?} {missing:?}");
+        assert!(missing.iter().any(|p| p.contains("hive-gone")), "{found:?} {missing:?}");
     }
 
     #[test]
@@ -2966,18 +3046,18 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
             put_note(&v, &format!("projects\\app\\filler-{i}.md"), "", "2026-10-20", "nothing to see in this filler note");
         }
         put_note(&v, "projects\\app\\target.md", "", "2026-10-20", "the quokka lives here");
-        let (out, _) = search_at(&v, "quokka", None);
+        let (out, _) = search_at(&v, "quokka", None, false);
         assert!(out.contains("projects\\app\\target.md:") && out.contains("quokka lives"), "{out}");
         put_note(&v, "projects\\app\\target.md", "", "2026-10-21", "the wombat lives here now");
-        let (out, _) = search_at(&v, "quokka", None);
+        let (out, _) = search_at(&v, "quokka", None, false);
         assert!(out.starts_with("No matches"), "stale text served: {out}");
-        let (out, _) = search_at(&v, "wombat", None);
+        let (out, _) = search_at(&v, "wombat", None, false);
         assert!(out.contains("wombat lives"), "{out}");
         put_note(&v, "projects\\app\\added.md", "", "2026-10-21", "a wombat was added");
-        let (out, _) = search_at(&v, "wombat", None);
+        let (out, _) = search_at(&v, "wombat", None, false);
         assert!(out.contains("added.md:") && out.contains("target.md:"), "{out}");
         std::fs::remove_file(v.join("projects\\app\\target.md")).unwrap();
-        let (out, _) = search_at(&v, "wombat", None);
+        let (out, _) = search_at(&v, "wombat", None, false);
         assert!(out.contains("added.md:") && !out.contains("target.md"), "{out}");
         let _ = std::fs::remove_dir_all(&v);
     }
@@ -2988,7 +3068,7 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
         put_note(&v, "projects\\app\\plain.md", "", "2026-10-20", "retry the flaky upload with a bigger buffer");
         put_note(&v, "projects\\app\\failed-upload.md", "type: dead-end\n", "2026-10-01", "retry the flaky upload with a bigger buffer failed on 2026-10-01");
         // Same words, same folder, same file time: only the dead-end rule orders them.
-        let (out, shown) = search_at(&v, "flaky upload buffer", Some("app"));
+        let (out, shown) = search_at(&v, "flaky upload buffer", Some("app"), false);
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].starts_with("- Dead end: projects\\app\\failed-upload.md:"), "{out}");
         assert!(lines[1].starts_with("- projects\\app\\plain.md:") && !lines[1].contains("Dead end"), "{out}");
@@ -3002,7 +3082,7 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
         let v = scratch_vault("hits");
         put_note(&v, "projects\\app\\a.md", "", "2026-10-20", "zebra crossing rules");
         put_note(&v, "projects\\app\\b.md", "", "2026-10-20", "nothing relevant");
-        let (_, shown) = search_at(&v, "zebra crossing", None);
+        let (_, shown) = search_at(&v, "zebra crossing", None, false);
         record_hits(&v, &shown, 1_792_497_600);
         record_hits(&v, &shown, 1_792_497_700);
         let raw = std::fs::read_to_string(v.join(".hive").join("search-hits.json")).unwrap();
@@ -3021,7 +3101,6 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
         record_hits(&v, &["projects\\app\\b.md".to_string()], 1_792_497_600 + crate::time::DAY + 1);
         let h: SearchHits = serde_json::from_str(&std::fs::read_to_string(v.join(".hive").join("search-hits.json")).unwrap()).unwrap();
         assert_eq!(h.notes.keys().collect::<Vec<_>>(), ["projects\\app\\b.md"]);
-        assert!(!v.join(".hive").join("search-hits.lock").exists());
         let _ = std::fs::remove_dir_all(&v);
     }
 
@@ -3045,7 +3124,7 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
         let h: SearchHits = serde_json::from_str(&std::fs::read_to_string(v.join(".hive").join("search-hits.json")).unwrap()).unwrap();
         assert_eq!(h.notes["projects\\app\\a.md"].count, 80);
         let left: Vec<_> = std::fs::read_dir(v.join(".hive")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(left, ["search-hits.json"], "{left:?}");
+        assert_eq!(left, ["search-hits.json", "search-hits.json.lock"], "{left:?}");
         let _ = std::fs::remove_dir_all(&v);
     }
 
@@ -3067,7 +3146,7 @@ old config was deleted."), ["C:\\hive-nowhere\\dead-repo"]);
         let h: SearchHits = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(h.notes["projects\\app\\a.md"].count, 2);
         let left: Vec<_> = std::fs::read_dir(v2.join(".hive")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(left, ["search-hits.json"], "{left:?}");
+        assert_eq!(left, ["search-hits.json", "search-hits.json.lock"], "{left:?}");
         let _ = std::fs::remove_dir_all(&v);
     }
 
